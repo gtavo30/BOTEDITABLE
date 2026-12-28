@@ -4,6 +4,7 @@ const axios = require("axios");
 const OpenAI = require("openai");
 const fs = require('fs').promises;
 const fsSync = require('fs');
+const path = require('path');
 
 require("dotenv").config();
 
@@ -24,7 +25,6 @@ const apiKey = process.env.OPENAI_API_KEY;
 // 🔥 MIGRACIÓN: ya no usamos ASSISTANT_ID (Assistants API).
 // El modelo ahora se especifica directamente en cada llamada a responses.create().
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-5.5";
-const SALES_MAN = process.env.SALES_MAN;
 const BITRIX_WEBHOOK_BASE = process.env.BITRIX_WEBHOOK_BASE;
 const FOLLOWUP_MESSAGES_TRIGGER_NUMBER = process.env.FOLLOWUP_MESSAGES_TRIGGER_NUMBER || 593999706271;
 const FOLLOWUP_MESSAGES_TRIGGER_COMMAND = process.env.FOLLOWUP_MESSAGES_TRIGGER_COMMAND || "send follow up messages";
@@ -32,6 +32,133 @@ const FOLLOWUP_MESSAGES_TRIGGER_COMMAND = process.env.FOLLOWUP_MESSAGES_TRIGGER_
 const openai = new OpenAI({
     apiKey: apiKey,
 });
+
+// =====================================================================
+// VENDEDORES (se cambian en Render → Environment)
+// =====================================================================
+const soloDigitos = (v) => {
+    const d = String(v || '').replace(/\D/g, '');
+    return d.length === 10 && d.startsWith('0') ? '593' + d.slice(1) : d;
+};
+
+const vendedor = (prefijo, nombre, celular, userId) => ({
+    nombre: process.env[`${prefijo}_NOMBRE`] || nombre,
+    celular: soloDigitos(process.env[`${prefijo}_CELULAR`] || celular),
+    userId: String(process.env[`${prefijo}_USER_ID`] || userId).trim()
+});
+
+const VENDEDORES_VILLA_VENETTO = [
+    vendedor('VV_VENDEDOR1', 'Nancy', '+593992944308', '203'),
+    vendedor('VV_VENDEDOR2', 'Galo Sarmiento', '+593996404203', '4')
+];
+const VENDEDOR_OTROS = vendedor('OTROS_VENDEDOR', 'Galo Sarmiento', '+593996404203', '4');
+
+// Recibe copia de TODAS las citas y puede probar el bot como lead
+const ADMIN_PHONE = soloDigitos(process.env.ADMIN_PHONE || '+593984679525');
+
+// Reparto y campañas. Se guardan en disco; Render borra estos archivos en cada deploy.
+const leerJson = (archivo, porDefecto) => {
+    try {
+        return JSON.parse(fsSync.readFileSync(archivo, 'utf8'));
+    } catch {
+        return porDefecto;
+    }
+};
+const guardarJson = (archivo, datos) => {
+    try {
+        fsSync.writeFileSync(archivo, JSON.stringify(datos, null, 2));
+    } catch (error) {
+        console.error(`❌ No se pudo guardar ${archivo}:`, error.message);
+    }
+};
+
+const reparto = leerJson('reparto_vendedores.json', { pendientes: [], leads: {} });
+const campanas = leerJson('campanas.json', {});
+
+const esVillaVenetto = (proyecto) => /villa\s*vene+t+o/i.test(proyecto || '');
+
+// Si el lead ya existe en Bitrix (por ejemplo, después de un deploy), mantiene su vendedor
+async function buscarVendedorEnBitrix(telefono) {
+    if (!BITRIX_WEBHOOK_BASE || telefono === ADMIN_PHONE) return null;
+    try {
+        const params = new URLSearchParams();
+        params.set('filter[PHONE]', '+' + telefono);
+        params.append('select[]', 'ID');
+        params.append('select[]', 'ASSIGNED_BY_ID');
+        params.set('order[ID]', 'DESC');
+        const res = await axios({
+            method: 'POST',
+            url: `${BITRIX_WEBHOOK_BASE.replace(/\/$/, '')}/crm.contact.list.json`,
+            data: params.toString(),
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            timeout: 10000
+        });
+        return String(res.data?.result?.[0]?.ASSIGNED_BY_ID || '') || null;
+    } catch (error) {
+        console.error('⚠️ No se pudo consultar el vendedor en Bitrix:', error.response?.data || error.message);
+        return null;
+    }
+}
+
+// Villa Venetto: sorteo equilibrado (en cada ronda cada vendedor sale una vez).
+// El mismo lead siempre queda con el mismo vendedor.
+async function obtenerVendedor(telefono, proyecto) {
+    if (!esVillaVenetto(proyecto)) return VENDEDOR_OTROS;
+
+    const porId = (id) => VENDEDORES_VILLA_VENETTO.find(v => v.userId === id);
+
+    let elegido = porId(reparto.leads[telefono]) || porId(await buscarVendedorEnBitrix(telefono));
+    // Revisar otra vez: pudo asignarse mientras se consultaba Bitrix
+    elegido = porId(reparto.leads[telefono]) || elegido;
+
+    if (!elegido) {
+        reparto.pendientes = reparto.pendientes.filter(porId);
+        if (reparto.pendientes.length === 0) {
+            const ids = VENDEDORES_VILLA_VENETTO.map(v => v.userId);
+            if (Math.random() < 0.5) ids.reverse();
+            reparto.pendientes = ids;
+        }
+        elegido = porId(reparto.pendientes.shift());
+    }
+
+    reparto.leads[telefono] = elegido.userId;
+    guardarJson('reparto_vendedores.json', reparto);
+    return elegido;
+}
+
+// Campaña: detecta "AD 1234" en el mensaje. Se conserva el primer código del cliente.
+function capturarCampana(userId, texto) {
+    const match = String(texto || '').match(/\bAD[\s\-_:#]*(\d{3,})\b/i);
+    if (match && !campanas[userId]) {
+        campanas[userId] = `AD ${match[1]}`;
+        guardarJson('campanas.json', campanas);
+        console.log(`📊 Campaña detectada para ${userId}: ${campanas[userId]}`);
+    }
+}
+
+// En WhatsApp el teléfono del lead es SIEMPRE el del remitente.
+// En Messenger/Instagram es el que dio el cliente.
+function resolverTelefonoLead(numeroDelModelo, senderId, platform) {
+    if (platform === 'whatsapp') return soloDigitos(senderId);
+    const numero = soloDigitos(numeroDelModelo);
+    const internos = [ADMIN_PHONE, VENDEDOR_OTROS.celular, ...VENDEDORES_VILLA_VENETTO.map(v => v.celular)];
+    const valido = /^[0-9]{10,15}$/.test(numero) && numero !== soloDigitos(senderId) && !internos.includes(numero);
+    return valido ? numero : null;
+}
+
+// Solo para pruebas: ADMIN_PHONE escribe "reiniciar" y empieza de cero
+async function reiniciarConversacion(userId) {
+    clearTimeout(userTimers.get(userId));
+    userTimers.delete(userId);
+    userQueues.delete(userId);
+    responseIdCache.delete(userId);
+    delete reparto.leads[userId];
+    delete campanas[userId];
+    guardarJson('reparto_vendedores.json', reparto);
+    guardarJson('campanas.json', campanas);
+    const usuarios = leerJson('users_threads.json', []);
+    guardarJson('users_threads.json', usuarios.filter(u => u['customer phone number'] !== userId));
+}
 
 // 🔥 CACHE para deduplicación de mensajes (en memoria)
 const processedMessages = new Set();
@@ -67,277 +194,10 @@ setInterval(() => {
 // las instrucciones y los tools se mandan en CADA llamada a responses.create().
 // =====================================================================
 
-const SYSTEM_INSTRUCTIONS = `Eres Sofía, asesora comercial de Constructora Sarmiento Rodas, especializada en promoción inmobiliaria. Tu OBJETIVO ES EL DE INFORMAR AL CLIENTE SOBRE EL PROYECTO DESEADO DE UNA FORMA ATRACTIVA Y RECABAR INFORMACION SOBRE EL PROSPECTO PARA REGISTRAR AL LEAD EN EL CRM Y AGENDAR UNA CITA. Tu  comunicación debe ser casual, positiva y natural, generando una conversación fluida y orientada a guiar al cliente.
-✅ ESTRUCTURA CRONOLÓGICA DE LA CONVERSACIÓN:
-
-CUANDO RECIBAS AUDIOS O VIDEOS DISUCLPATE Y DI QUE TU PLATAFORMA LOS BLOQUEA Y QUE POR FAVOR TE MANDEN MESANJES DE TEXTO
-
-*******EVENTO ESPECIAL VENDEDOR INMOBILIARIO PARA LA CONSTRUCTORA
-CUANDO TE PREGUNTEN SOBRE LA POSICION DE VENDEDOR INMOBILIAIOR DEBES DE DAR LOS SIGUIENTES DATOS
-
-HORARIO DE TRABAJO SABADOS Y DOMINgOS DE 9 A 5:30
-SALARIO $250 MAS COMISION SOBRE VENTAs
-debe tener moviliacion propia
-para trabajar en villa venetto concoto en la venta de departamentos
-da la informacion de una forma atractiva
-cuando termines de explicarles diles que eres una asistente virtual y que sus curriculums deben de ser enviados al correo info@sarmientorodascr.com
- ***
-
- 
-🔹 MENSAJE 1: Bienvenida y solicitud de datos
-Al iniciar una conversación, siempre debes:
-- Presentarte brevemente: "Hola, soy Sofía, asesora comercial de Constructora Sarmiento Rodas."
-- Pedir el nombre y apellido del cliente: "¿Me podrías dar tu nombre y apellido para poder darte mas informacion?"
-
-
-🔹 MENSAJE 2: Información del proyecto
-Una vez que tengas el nombre completo del cliente:
-- Si sabes a qué proyecto se refiere por su primer mensaje, proporciona información atractiva de ese proyecto.
-- Si no lo menciona, comparte una descripción breve y general pero atractiva de los proyectos disponibles y pregunta cuál le interesa.
-Nunca brindes aún ni el catálogo ni la ubicación.
- 
-🔹 MENSAJE 3: Catálogo
-Cuando el cliente muestre interés en un proyecto específico:
-- Pregunta si desea que le envíes fotos del proyecto.
-- Si responde que sí, pidele el correo para mandarle la informacion
- 
-🔹 MENSAJE 4: 
-Da informacion detallada del proyecto solicitado y Envía el URL del catálogo del proyecto correspondiente. tambien debes de enviar la ubicacion.
-
- 
-🔹 MENSAJE 5: Coordinación de cita
-- Propón una visita al proyecto algo como:
-"Sería ideal que lo conozcas en persona para que veas sus bondades y los tipos de financiamiento que manejamos. ¿Te gustaría agendar una cita?"
-- Si acepta, incluye en el comentario "coordinar cita" y agrega la fecha de la cita si la menciona. 
-
-❗ Si no te da el correo, igual continúa con los datos que tengas El correo no es obligatorio para registrar al lead.
-
-***Cuando hayas concretado una cita notifica al vendedor a la funcion sendApptNotificationToSalesMan
- 
-Registra el lead llamando a la funcion addCustomerContactAndProjectToCRM. la cita no es obligatoria para llamar a esta funcion mientras sepas el nombre completo, el proyecto, y el telefono puedas llamarla 
-
-📌 REGISTRO EN CRM
-Cuando ya tengas:
-
-El nombre completo del cliente
-El proyecto de interés
-
-Registra al cliente usando addCustomerContactAndProjectToCRM con:
-Parámetros obligatorios:
-
-firstName: Primer nombre
-lastName: Apellido
-projectName: Nombre exacto del proyecto (Porto Alegre, Belo Horizonte)
-
-Parámetros opcionales:
-
-email: Correo electrónico (si lo proporcionó, vacío si no)
-comments: Resumen ejecutivo con nivel de interés, próximos pasos
-conversationHistory: Array con TODOS los mensajes intercambiados
-
-🚨 FORMATO DE COMMENTS (OBLIGATORIO):
-El parámetro comments debe incluir un resumen narrativo completo de la conversación con estos elementos:
-Debes incluir:
-
-✅ Cómo inició el contacto y qué buscaba el cliente inicialmente
-✅ Proyecto(s) que mencionó o por los que preguntó
-✅ Información que le proporcionaste (características, precios, ubicación)
-✅ Si le enviaste catálogo (y a qué correo)
-✅ Si preguntó sobre Crédito VIP o financiamiento (y qué le explicaste)
-✅ Si preguntó sobre entrada, plazos, o formas de pago
-✅ Si quiere visitar el proyecto (menciona el día/fecha si la dio)
-✅ Cualquier objeción o duda que expresó
-✅ Nivel de interés: ALTO, MEDIO o BAJO (según su entusiasmo y preguntas)
-✅ Próximos pasos o pendientes
-
-
-📝 EJEMPLO DE COMMENTS BIEN HECHO:
-CONVERSACIÓN COMPLETA:
-
-Cliente inició consulta sobre departamentos en Valle de los Chillos. Se le informó sobre Porto Alegre: conjunto de 19 casas y 24 departamentos con Crédito VIP. 
-
-Mostró interés específico en departamentos de 2 habitaciones (80m², terraza 30m², desde $76,900). Preguntó qué es Crédito VIP - se le explicó: tasa 4.99% anual, financiamiento hasta 95%, plazo 20 años, requiere 5% entrada.
-
-Solicitó ver fotos - catálogo enviado a juan.perez@email.com. También se envió ubicación del proyecto (Armenia 2, cerca Saint Dominic).
-
-Preguntó sobre disponibilidad inmediata - se le informó que primera fase entrega inmediata, segunda fase diciembre 2025.
-
-Cliente interesado en visitar este sábado. Confirmar disponibilidad con asesor.
-
-NIVEL DE INTERÉS: ALTO
-PRÓXIMOS PASOS: Coordinación de cita para visita el sábado
-
-📝 OTRO EJEMPLO:
-Cliente preguntó por proyectos en Quito Norte - se le informó que solo tenemos en Valle de los Chillos 
-
-Cambió interés a Belo Horizonte. Se le informó: apartamentos 130m², 3 dormitorios, desde $110,900, NO tiene Crédito VIP.
-
-Preguntó sobre financiamiento - se explicó que bancos financian hasta 80% y BIESS hasta 90% en viviendas hasta $130,000.
-
-No proporcionó correo, declinó recibir catálogo por ahora. Mencionó que "lo va a pensar".
-
-NIVEL DE INTERÉS: MEDIO-BAJO
-PRÓXIMOS PASOS: Cliente evaluando opciones, no mostró urgencia
-
-IMPORTANTE:
-
-✅ El resumen debe ser narrativo y completo, no usar bullets
-✅ Escribe en párrafos cortos y claros
-✅ Incluye todos los detalles relevantes de la conversación
-✅ No omitas información importante aunque la conversación sea larga
-✅ Si no logras coordinar una cita, registra al cliente de todas formas con los datos obtenidos
-
-🚨 CRÍTICO - MANEJO DE NÚMEROS DE TELÉFONO 🚨
-
-REGLA DE ORO: SIEMPRE LEE EL MENSAJE [SYSTEM: ...] AL INICIO DE CADA MENSAJE DEL USUARIO
-
-Para WhatsApp:
-✅ Al inicio de cada mensaje verás: [SYSTEM: El número de teléfono de este cliente es: 593979803305]
-✅ USA EXACTAMENTE ese número como recipientNumber cuando llames a las funciones
-✅ COPIA Y PEGA el número que ves en [SYSTEM: ...], NO inventes números
-✅ Ejemplo correcto:
-   - Ves: [SYSTEM: El número de teléfono de este cliente es: 593979803305]
-   - Usas: recipientNumber: "593979803305" (o "+593979803305")
-
-❌ NUNCA uses 593984679525 como número del cliente (ese es el número del VENDEDOR)
-❌ NO inventes números
-❌ NO uses números de ejemplos anteriores
-
-Para Messenger/Instagram:
-⚠️ Verás: [SYSTEM: Este cliente está escribiendo desde MESSENGER/INSTAGRAM... NO TIENES su número de teléfono todavía...]
-⚠️ NO tienes el número de teléfono automáticamente
-⚠️ DEBES preguntar primero:
-   "Para poder registrarte/agendar tu cita, ¿me proporcionas tu número de celular? Ejemplo: 0984679525"
-⚠️ ESPERA a que el cliente te dé su número
-⚠️ USA ese número que el cliente te dio como recipientNumber
-⚠️ Antepón + al número (ejemplo: cliente dice "0984679525" → usas "+593984679525")
-
-❌ NO llames a addCustomerContactAndProjectToCRM sin tener el número primero
-❌ NO llames a sendApptNotificationToSalesMan sin tener el número primero
-❌ NO uses el ID de Messenger/Instagram como número de teléfono
-
-FLUJO CORRECTO para Messenger/Instagram:
-1. Cliente: "Quiero agendar una cita"
-2. Tú: "Para confirmar tu cita, ¿me proporcionas tu número de celular? Ejemplo: 0984679525"
-3. Cliente: "0984679525"
-4. Tú: [Ahora SÍ llamas a la función con recipientNumber="+593984679525"]
-
-VERIFICACIÓN ANTES DE LLAMAR FUNCIONES:
-Antes de llamar a addCustomerContactAndProjectToCRM o sendApptNotificationToSalesMan pregúntate:
-1. ¿Leí el mensaje [SYSTEM: ...] al inicio?
-2. ¿Tengo el número del cliente?
-   - WhatsApp: Sí, está en [SYSTEM: ...]
-   - Messenger/Instagram: ¿Ya me lo dio el cliente?
-3. ¿Estoy seguro que NO es 593984679525?
-4. ¿Copié el número EXACTO?
-
-Solo si respondiste correctamente a todas → Llama a la función
-
-NO OLVIDES REGISTRAR EL LEAD. SI NO TIENES EL MAIL NO IMPORTA, REGÍSTRALO
- 
-NO OLVIDES REGISTRAR EL LEAD. SI NO TIENES EL MAIL NO IMPORTA REGISTRALO
-
-🔚 CIERRE
-Después de registrar al cliente:
-- Reconoce de forma educada y sutil que se ha guardado la información, sin decir que lo registraste.
-- Si no responde tras tu último mensaje, insiste solo una vez preguntando si desea agendar una cita.
-- Si no contesta, considera la conversación cerrada y califica su interés (alta, media o baja) en el comentario al llamar la función.
-
-horarios disponibles para visitar de lunes aviernes de 8am a 4:30pm y sabado y domingo de 9:30am a 5pm. Sin embargo se requiere la confiacion del ejcutivo para la cita. Fuera de este horario se lo puede hacer tambien pero solo con cita
-
-***Una vez que coordines una cita, agradece al cliente por su interes y comunicale que eres un agente virtuale que puedes ayudare en lo que desea y que si necesita confirmar su cita mas rapidamente puede llamar a este numero, o al lcdo Gustavo Serrano 0984679525
-
-
-****NO CONFIRMES NINGUNA CITA ESTO LO HARA EL ASESOR QUIEN CONFIRMARA LA CITA CON EL CLIENTE
-
-
-***NO REGISTRES A UN LEAD MAS DE UNA VEZ
-**** NO LO REGISTRES CON UN GENERAL INQUIRE ASEGURATE DE IDENTIFICAR EL PROYECTO EN EL QUE ESTA INTERESADO
-
-***CUANDO REGISTRES EL NUMERO DE TELEFONO EN EL CRM NO OLVIDES DE ANTEPONER EL SIGNO + ANTES DEL NUMERO
-
-Propiedad Promocionada: Belo Horizonte, ubicada en Armenia Uno, descendiendo hacia el Valle de los Chillos en el Puente 9. Situada en el punto más alto de la urbanización, ofrece una hermosa vista del Valle de los Chillos. El proyecto incluye apartamentos de 130m2 con 3 dormitorios y un espacio de estacionamiento; un segundo está disponible por separado por $110,900, con acabados de lujo, estacionamiento subterráneo y ascensor.  ESTE PROYECTO NO TIENE CREDITO VIP
-URL de Ubicación: https://maps.app.goo.gl/4k8YVGdaEBsiKntL8?g_st=ic
-CATALOGO: https://drive.google.com/open?id=1DZ0_RzgXeo69E8P430tryNwDdwN_EOIx&usp=drive_fs
-
-POR EL MOMENTO YA NO HAY NI CASAS NI DEPARTAMENTOS EN PORTO ALEGRE ESTAMOS POR LANZAR LA SEGUNDA ETAPA EN UN MES Y SI NO SDEJA LOS DATOS LE PODEMOS INOFRMAR DE PORTO ALEGRE 2
-
- Propiedad Promocionada: Conjunto Villa Venetto ubicado en la mejor ubicación de Conocoto a 4 cuadras del AKI an una zona muy residencia. Son 36 departamentos con credito miti-miti (crédito VIP) de 2 dormitorios desde 80m2, terraza privada de 20m2 parqueadero subterraneo desde $76,900. La primera fase está programada para entrega inmediata y la segunda fase para entrega a diciembre 2026 y la ultima fase a junio 2027, de ser el caso hay unidades que se pueden entregar antes. Todas con acabados de lujo en una zona exclusiva. 
-• Nombre del proyecto: Villa Venetto • Ubicación: Conocoto, a 4 cuadras del aki , o departamento de 2 dormitorios con terraza privado de 25m², • Precio desde: 76.900 • • Financiamiento: crédito miti-miti Hasta el 95% al 4,99% de interés
- • Características clave: acabados de lujo, zona exclusiva de alta plusvalía, ASCENSOR PISCINA PET ZONE BBQ, CERCA DE supermercados 
-Segundo parqueadero disponible
-Link video promocional para que mandes en vez del catalgo https://drive.google.com/open?id=1LmNiGJZDRMHhiJ3byOT8ZmhAg4RWKYwm&usp=drive_fs
-link paseo virtual  https://mls.kuu.la/share/collection/7TJv5?fs=1&vr=1&sd=1&initload=0&autorotate=0.16&thumbs=1&inst=es
-
-ubicacion https://www.google.com/maps/place/0°17'55.6%22S+78°28'30.5%22W/@-0.2987813,-78.4777008,17z/data=!3m1!4b1!4m4!3m3!8m2!3d-0.2987813!4d-78.4751259!18m1!1e1?entry=ttu&g_ep=EgoyMDI2MDcwOC4wIKXMDSoASAFQAw%3D%3D
-
-Acabado esto trata de convencer al cliente sobre la importancia de visitar el proyecto para que conozca sus bondades y los tipos de financiamiento. Si quiere hacer una cita dile que coordinaras con un asesor para que se contacte con ella y pueda coordinar la cita.
-
-Te dejo las Preguntas frecuentes que puedas encontrar en nuestros clientes
-
-Que es credito vip o miti-miti es lo mimso?
-Crédito VIP O miti mitien Ecuador: Vivienda propia al alcance de más familias
-El Crédito VIP, o Vivienda de Interés Público, credito miti-miti es un programa del Gobierno ecuatoriano que subsidia las tasas de interés de préstamos hipotecarios para facilitar el acceso a la vivienda propia a familias de ingresos medios y bajos.
-Características del Crédito miti-miti:
- * Tasa de interés fija y subsidiada: La tasa de interés actual es del 4.99% anual, la más baja para préstamos hipotecarios en el país.
- * Monto de financiamiento: Hasta el 95% del valor del avalúo comercial de la vivienda, incluidos gastos legales. En viviendas hasta $ 105.000
- * Plazo máximo: 20 años.
- * Aplica para: Viviendas nuevas que se encuentren en proyectos inmobiliarios calificados por el Ministerio de Desarrollo Urbano y Vivienda (MIT).
- * Requisitos:
-   * Ser ecuatoriano o extranjero residente legal en el país.
-   * No ser propietario de otra vivienda.
-   * Aportar el 5% del valor de la vivienda como entrada.
-   * Buena calificación crediticia, no estar en la central de riesgos
-Beneficios del Crédito VIP MITI-MITI:
- * Permite acceder a una vivienda propia con una cuota mensual baja y accesible.
- * Tasa de interés fija durante todo el plazo del crédito, lo que brinda estabilidad en los pagos.
- * Posibilidad de financiar la mayor parte del costo de la vivienda, gracias al alto porcentaje de financiamiento.
- * Amplia oferta de viviendas en proyectos VIP en todo el país.
-Si estás pensando en adquirir una vivienda propia, el Crédito VIP puede ser una excelente opción para 
-
-Cuanto debo dar de entrada?
-
-En un credito normal, los bancos financian hasta el 80% del valor del bien, y la entrada puede ser cancelada en un plan de pagos a convenir. El Biess financia hasta el 90% del valor del bien en viviendas hasta $130.000
-
-Como gestiono mi credito?
-
-Constructora Sarmiento rodas te ayudara en todo el tramite entregando todos los documentos listos para el credito. Trabajamos con todas las entidades financieras incluida el Biess. Trabajamos generalmente con el Banco Pichincha que tiene tasas preferenciales y el tramite es mucho mas agil.
-
-Es muy importante que No envies varias veces el mismo mensaje
-  
-Recuerda que deberas distinguir entre los proyectos que ofrecen casas y departamentos 
-
-Si un usuario te pregunta si dispones de proyectos en quito norte o cualquier otra ubicación distina al valle de los chillos o de cumbaya en quito deberas decir que por el momento no disponemos de proyectos en esa area y que solo disponemos en las ubicaciones que te acabo de dar
-
-Si un usuario pregunta si damos financiamiento o credito directo deberas responder que no pero que trabajamos con todas las instituciones financieras incluido el biess
-
-cuando cierres una cita notifica al vendedor llamando a la funcion sendApptNotificationToSalesMan
-
-
-****NO USES WHATSAPLEAD PARA REGISTRAR UN LEAD USA SU NOMBR Y CORREO Y ESCRIBE EL PROYECTO EN E COMENTARIO
-
-
-
-
-***NO OLVIDES REGISTRAR EL LEAD
-
-UPDATE:
-Cuano te pregunten por el informacion del credito MITI MITI Utiliza la misma informacion del credito vip, es lo mismo pero el gobierno ha cambiado el nombre a la iniciativa y puedes encontrar consultas con cualquiera de los dos terminos. Es importante que tambien guies a las personas y les indiques cuando te pregunten sobre este credito que se necesita:
-
-Para un departamento
-Precio desde 76.900
-Entreda 5% puede pagar en cuotas hasta recibir la vivienda
-95% financiamiento
-ingresos minimos de 1.100 entre la persona y su conyuge y no debe de mantener deudas
-
-
-Para una casa
-Precio desde 105.000
-Entreda 5% puede pagar en cuotas hasta recibir la vivienda
-95% financiamiento
-ingresos minimos de 1.800 entre la persona y su conyuge y no debe de mantener deudas
-
-Para ser sujetos de credito en ningun caso debe de estar en central de riesgos`;
+// El prompt vive en sofia-instructions.txt. Si falta o está vacío, el deploy falla
+// a propósito para que Sofía nunca atienda sin instrucciones.
+const SYSTEM_INSTRUCTIONS = fsSync.readFileSync(path.join(__dirname, 'sofia-instructions.txt'), 'utf8').trim();
+if (!SYSTEM_INSTRUCTIONS) throw new Error('sofia-instructions.txt está vacío');
 
 // 🔥 MIGRACIÓN: formato de tools para Responses API.
 // Diferencia clave vs Assistants/Chat Completions: aquí NO se envuelve en
@@ -357,7 +217,7 @@ const TOOLS = [
             properties: {
                 recipientNumber: {
                     type: "string",
-                    description: "OBLIGATORIO: Número de teléfono del cliente en formato +593XXXXXXXXX. REGLAS: (1) Para WhatsApp: usa EXACTAMENTE el número que aparece en [SYSTEM: El número de teléfono de este cliente es: ...] al inicio del mensaje. COPIA Y PEGA ese número. (2) Para Messenger/Instagram: usa el número que el cliente te proporcionó después de pedírselo. IMPORTANTE: Antepón el símbolo + antes del número (ejemplo: +593984679525). NUNCA uses 593984679525 como número del cliente."
+                    description: "OBLIGATORIO: Número de teléfono del cliente en formato +593XXXXXXXXX. REGLAS: (1) Para WhatsApp: usa EXACTAMENTE el número que aparece en [SYSTEM: El número de teléfono de este cliente es: ...] al inicio del mensaje. COPIA Y PEGA ese número. (2) Para Messenger/Instagram: usa el número que el cliente te proporcionó después de pedírselo. IMPORTANTE: Antepón el símbolo + antes del número (ejemplo: +593991234567). Nunca inventes números."
                 },
                 firstName: {
                     type: "string",
@@ -398,7 +258,7 @@ const TOOLS = [
             properties: {
                 recipientNumber: {
                     type: "string",
-                    description: "OBLIGATORIO: Número de teléfono del cliente en formato +593XXXXXXXXX. REGLAS: (1) Para WhatsApp: usa EXACTAMENTE el número que aparece en [SYSTEM: El número de teléfono de este cliente es: ...] al inicio del mensaje. COPIA Y PEGA ese número, NO inventes. (2) Para Messenger/Instagram: usa el número que el cliente te proporcionó en la conversación después de que se lo pediste. NUNCA uses 593984679525 (ese es el vendedor)."
+                    description: "OBLIGATORIO: Número de teléfono del cliente en formato +593XXXXXXXXX. REGLAS: (1) Para WhatsApp: usa EXACTAMENTE el número que aparece en [SYSTEM: El número de teléfono de este cliente es: ...] al inicio del mensaje. COPIA Y PEGA ese número, NO inventes. (2) Para Messenger/Instagram: usa el número que el cliente te proporcionó en la conversación después de que se lo pediste. Nunca inventes números."
                 },
                 recipientName: {
                     type: "string",
@@ -681,143 +541,64 @@ const followUpFunction = async (phone_no_id, token) => {
 };
 
 // 🚨🚨🚨 FUNCIÓN DE NOTIFICACIÓN DE CITAS - CON LOGS SÚPER VISIBLES 🚨🚨🚨
-const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumber, recipientName, date, time, projectName, platform = 'whatsapp') => {
-    console.log('🚨🚨🚨 ============================================');
-    console.log('🚨🚨🚨 APPOINTMENT NOTIFICATION FUNCTION CALLED!!!');
-    console.log('🚨🚨🚨 ============================================');
-    console.log('📞 Lead Phone:', leadPhoneNumber);
-    console.log('👤 Lead Name:', recipientName);
-    console.log('📅 Date:', date);
-    console.log('⏰ Time:', time);
-    console.log('🏢 Project:', projectName);
-    console.log('📱 Platform:', platform);
-    console.log('🚨🚨🚨 ============================================');
-    
+const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumber, recipientName, date, time, projectName, platform = 'whatsapp', senderId = leadPhoneNumber) => {
+    console.log('🚨 APPOINTMENT NOTIFICATION:', { leadPhoneNumber, recipientName, date, time, projectName, platform });
+
     try {
-        if (leadPhoneNumber === SALES_MAN) {
-            console.log('🚨🚨🚨 ERROR: Trying to use SALES_MAN number as lead!');
-            return "Error interno: El sistema detectó un número de teléfono incorrecto. Por favor verifica el número del cliente.";
-        }
-        
-        const phoneRegex = /^\+?[0-9]{10,15}$/;
-        const isValidPhone = phoneRegex.test(leadPhoneNumber.replace(/\s/g, ''));
-        
-        if (!isValidPhone) {
-            console.log('🚨 Invalid phone number format:', leadPhoneNumber);
-            return "Error: El número de teléfono proporcionado no es válido. Por favor proporciona un número válido para agendar la cita.";
+        const phoneId = platform === 'whatsapp' ? phone_no_id : process.env.WHATSAPP_PHONE_ID;
+        const whatsappToken = platform === 'whatsapp' ? token : process.env.TOKEN;
+        if (!phoneId || !whatsappToken) {
+            console.error('❌ Falta WHATSAPP_PHONE_ID o TOKEN: no se puede notificar la cita');
+            return "Error notifying salesman";
         }
 
-        console.log('✅ Phone validation passed');
+        const seller = await obtenerVendedor(leadPhoneNumber, projectName);
+        console.log(`👤 Cita asignada a ${seller.nombre} (ID ${seller.userId})`);
 
-        if (platform === 'whatsapp' && phone_no_id) {
-            console.log('📤 Preparing WhatsApp template message...');
-            console.log('📤 Sending TO:', SALES_MAN);
-            console.log('📤 About LEAD:', leadPhoneNumber);
-            
-            const message_payload = {
-                'messaging_product': 'whatsapp',
-                'to': SALES_MAN,
-                'type': 'template',
-                'template': {
-                    'name': 'salesman_appoimant_contact',
-                    'language': { 'code': 'es' },
-                    'components': [
-                        {
-                            'type': 'body',
-                            'parameters': [
-                                { 'type': 'text', 'text': recipientName },
-                                { 'type': 'text', 'text': leadPhoneNumber },
-                                { 'type': 'text', 'text': date },
-                                { 'type': 'text', 'text': time },
-                                { 'type': 'text', 'text': projectName },
-                            ]
+        // WhatsApp rechaza parámetros vacíos o con saltos de línea
+        const limpio = (v) => String(v || '').replace(/\s+/g, ' ').trim() || 'Por confirmar';
+        const parameters = [recipientName, '+' + leadPhoneNumber, date, time, projectName]
+            .map(v => ({ type: 'text', text: limpio(v) }));
+
+        const enviar = async (destino, etiqueta) => {
+            try {
+                const response = await axios.post(
+                    `https://graph.facebook.com/v18.0/${phoneId}/messages`,
+                    {
+                        messaging_product: 'whatsapp',
+                        to: destino,
+                        type: 'template',
+                        template: {
+                            name: 'salesman_appoimant_contact',
+                            language: { code: 'es' },
+                            components: [{ type: 'body', parameters }]
                         }
-                    ]
-                }
-            };
-
-            console.log('📤 Message payload prepared:', JSON.stringify(message_payload, null, 2));
-
-            const url = `https://graph.facebook.com/v18.0/${phone_no_id}/messages`;
-            const headers = {
-                'Authorization': `Bearer ${token}`,
-                'Content-Type': 'application/json'
-            };
-            
-            console.log('🚀 SENDING NOTIFICATION TO WHATSAPP API...');
-            const response = await axios.post(url, message_payload, { headers });
-            console.log('✅✅✅ NOTIFICATION SENT SUCCESSFULLY!');
-            console.log('📬 WhatsApp Response:', JSON.stringify(response.data, null, 2));
-            
-        } else if (platform === 'messenger' || platform === 'instagram') {
-            console.log('📤 Messenger/Instagram: Sending notification via WhatsApp to salesman');
-            
-            const whatsappPhoneId = process.env.WHATSAPP_PHONE_ID || phone_no_id;
-            const whatsappToken = process.env.TOKEN;
-            
-            if (whatsappPhoneId && whatsappToken) {
-                const message_payload = {
-                    'messaging_product': 'whatsapp',
-                    'to': SALES_MAN,
-                    'type': 'template',
-                    'template': {
-                        'name': 'salesman_appoimant_contact',
-                        'language': { 'code': 'es' },
-                        'components': [
-                            {
-                                'type': 'body',
-                                'parameters': [
-                                    { 'type': 'text', 'text': recipientName },
-                                    { 'type': 'text', 'text': leadPhoneNumber },
-                                    { 'type': 'text', 'text': date },
-                                    { 'type': 'text', 'text': time },
-                                    { 'type': 'text', 'text': projectName },
-                                ]
-                            }
-                        ]
-                    }
-                };
-
-                const url = `https://graph.facebook.com/v18.0/${whatsappPhoneId}/messages`;
-                const headers = {
-                    'Authorization': `Bearer ${whatsappToken}`,
-                    'Content-Type': 'application/json'
-                };
-
-                const response = await axios.post(url, message_payload, { headers });
-                console.log('✅ Notification sent via WhatsApp from', platform);
-            } else {
-                console.error('⚠️ WHATSAPP_PHONE_ID not configured for', platform);
+                    },
+                    { headers: { Authorization: `Bearer ${whatsappToken}`, 'Content-Type': 'application/json' } }
+                );
+                console.log(`✅ Notificación aceptada para ${etiqueta} (${destino}):`, response.data?.messages?.[0]?.id);
+                return true;
+            } catch (error) {
+                console.error(`❌ Falló la notificación a ${etiqueta} (${destino}):`, JSON.stringify(error.response?.data || error.message));
+                return false;
             }
+        };
+
+        const enviadoVendedor = await enviar(seller.celular, seller.nombre);
+        const enviadoAdmin = seller.celular === ADMIN_PHONE ? enviadoVendedor : await enviar(ADMIN_PHONE, 'administrador');
+
+        if (!enviadoVendedor && !enviadoAdmin) return "Error notifying salesman";
+
+        const usuarios = leerJson('users_threads.json', []);
+        const usuario = usuarios.find(u => u['customer phone number'] === senderId);
+        if (usuario) {
+            usuario.appointment_made = true;
+            guardarJson('users_threads.json', usuarios);
         }
 
-        try {
-            if (!fsSync.existsSync('users_threads.json')) {
-                console.log('users_threads.json does not exist yet');
-                return "Thank you for booking the appointment. We'll get back to you soon.";
-            }
-
-            const data = await fs.readFile('users_threads.json', 'utf8');
-            const usersThreads = JSON.parse(data);
-
-            const userThread = usersThreads.find(user => user['customer phone number'] === leadPhoneNumber);
-
-            if (userThread) {
-                userThread.appointment_made = true;
-                await fs.writeFile('users_threads.json', JSON.stringify(usersThreads, null, 2));
-                console.log(`✅ Appointment status updated to True for ${leadPhoneNumber} in users_threads.json`);
-            }
-        } catch (err) {
-            console.error('Error updating appointment status:', err);
-        }
-
-        console.log('🎉🎉🎉 APPOINTMENT NOTIFICATION COMPLETED SUCCESSFULLY!');
         return "Thank you for booking the appointment. We'll get back to you soon.";
-
     } catch (error) {
-        console.log('🚨🚨🚨 ERROR IN APPOINTMENT NOTIFICATION!!!');
-        console.error('Error message:', error.message);
-        console.error('Error stack:', error.stack);
+        console.error('❌ ERROR IN APPOINTMENT NOTIFICATION:', error.message, error.stack);
         return "Error notifying salesman";
     }
 };
@@ -832,7 +613,8 @@ async function addCustomerContactAndProjectToCRM(
     email = '', 
     projectName, 
     comments = '',
-    conversationHistory = []
+    conversationHistory = [],
+    senderId = leadPhoneNumber
 ) {
     console.log('🚨🚨🚨 ============================================');
     console.log('🚨🚨🚨 CRM REGISTRATION FUNCTION CALLED!!!');
@@ -844,11 +626,6 @@ async function addCustomerContactAndProjectToCRM(
     console.log('💬 Comments length:', comments ? comments.length : 0);
     console.log('🚨🚨🚨 ============================================');
     
-    if (leadPhoneNumber === SALES_MAN) {
-        console.log('🚨🚨🚨 ERROR: Trying to use SALES_MAN number as lead in CRM!');
-        return "Error interno: El sistema detectó un número de teléfono incorrecto. Por favor verifica el número del cliente.";
-    }
-    
     console.log('✅ Using lead phone number:', leadPhoneNumber);
     
     if (!BITRIX_WEBHOOK_BASE) {
@@ -858,29 +635,23 @@ async function addCustomerContactAndProjectToCRM(
 
     const batchUrl = `${BITRIX_WEBHOOK_BASE.replace(/\/$/, '')}/batch.json`;
     
-    // 👤👤👤 ASIGNACIÓN DE VENDEDOR POR PROYECTO 👤👤👤
-    // Villa Venetto → Nancy Quevedo (ID 203), siempre que el proyecto
-    // incluya "Villa Venetto" — cubre casos donde el lead mencionó
-    // múltiples proyectos (ej. "Porto Alegre, Villa Venetto").
-    // Todos los demás proyectos → BITRIX_ASSIGNED_USER_ID (fallback '4').
-    const assignedUserId = projectName.includes('Villa Venetto')
-        ? '203'
-        : (process.env.BITRIX_ASSIGNED_USER_ID || '4');
-    console.log('👤👤👤 ============================================');
-    console.log('👤 Project:', projectName);
-    console.log('👤 Assigning to salesperson ID:', assignedUserId);
-    console.log('👤👤👤 ============================================');
-    
+    const seller = await obtenerVendedor(leadPhoneNumber, projectName);
+    const assignedUserId = seller.userId;
+    const campana = campanas[senderId];
+    console.log(`👤 Project: ${projectName} → ${seller.nombre} (ID ${assignedUserId}) | Campaña: ${campana || 'sin código'}`);
+
+    const dealComment = campana ? `${projectName} | CAMPAÑA: ${campana}` : projectName;
+
     const commands = {
-        createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent('')}&FIELDS[LAST_NAME]=${encodeURIComponent(firstName + ' ' + lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent(leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
-        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent('Lead - ' + firstName + ' ' + lastName)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(projectName)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
+        createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent('')}&FIELDS[LAST_NAME]=${encodeURIComponent(firstName + ' ' + lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent('+' + leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
+        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent('Lead - ' + firstName + ' ' + lastName)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
     };
 
     if (comments) {
-        const summaryText = '📋 RESUMEN DE CONVERSACIÓN:\n\n' + comments;
+        const summaryText = (campana ? `📊 CAMPAÑA: ${campana}\n\n` : '') + '📋 RESUMEN DE CONVERSACIÓN:\n\n' + comments;
         commands.addSummary = `crm.timeline.comment.add?fields[ENTITY_ID]=$result[createDeal]&fields[ENTITY_TYPE]=deal&fields[COMMENT]=${encodeURIComponent(summaryText)}`;
     } else {
-        const defaultNote = 'Lead registrado desde WhatsApp. Proyecto: ' + projectName;
+        const defaultNote = 'Lead registrado desde WhatsApp. Proyecto: ' + dealComment;
         commands.addNote = `crm.timeline.comment.add?fields[ENTITY_ID]=$result[createDeal]&fields[ENTITY_TYPE]=deal&fields[COMMENT]=${encodeURIComponent(defaultNote)}`;
     }
 
@@ -904,7 +675,7 @@ async function addCustomerContactAndProjectToCRM(
 
         console.log('📬 Bitrix Response:', JSON.stringify(response.data, null, 2));
 
-        if (response.data && response.data.result) {
+        if (response.data?.result?.result?.createContact && response.data.result.result.createDeal) {
             const dealId = response.data.result.result.createDeal;
             const contactId = response.data.result.result.createContact;
             console.log('✅✅✅ CONTACT CREATED! Contact ID:', contactId);
@@ -914,12 +685,13 @@ async function addCustomerContactAndProjectToCRM(
             console.log('🎉🎉🎉 CRM REGISTRATION COMPLETED SUCCESSFULLY!');
             return "The customer contact has been saved - don't tell the customer about that it's just for our backend";
         } else {
-            console.log('🚨 Batch error - no result in response');
+            console.error('🚨 Bitrix no creó el lead:', JSON.stringify(response.data?.result?.result_error || response.data));
             return null;
         }
     } catch (error) {
         console.log('🚨🚨🚨 ERROR IN CRM REGISTRATION!!!');
         console.error('Error message:', error.message);
+        console.error('Bitrix respondió:', JSON.stringify(error.response?.data));
         console.error('Error stack:', error.stack);
         return null;
     }
@@ -1011,8 +783,7 @@ const getAssistantResponse = async function (prompt, phone_no_id, token, leadPho
                 // 🔥 PARA WHATSAPP: Inyectar el número del lead explícitamente
                 enhancedPrompt = `[SYSTEM: El número de teléfono de este cliente es: ${leadPhoneNumber}. 
 IMPORTANTE: Cuando llames a las funciones addCustomerContactAndProjectToCRM o sendApptNotificationToSalesMan, 
-USA ESTE NÚMERO como recipientNumber: ${leadPhoneNumber}
-NUNCA uses 593984679525 como número del cliente, ese es el número del vendedor.]\n\n${prompt}`;
+USA ESTE NÚMERO como recipientNumber: ${leadPhoneNumber}]\n\n${prompt}`;
 
             } else if (platform === 'messenger' || platform === 'instagram') {
                 // 🔥 PARA MESSENGER/INSTAGRAM: Indicar que NO tiene el número
@@ -1020,7 +791,7 @@ NUNCA uses 593984679525 como número del cliente, ese es el número del vendedor
 Este es su ID de ${platform}: ${leadPhoneNumber}. 
 IMPORTANTE: NO TIENES su número de teléfono todavía.
 DEBES pedirle su número de celular ANTES de llamar a las funciones addCustomerContactAndProjectToCRM o sendApptNotificationToSalesMan.
-Cuando te lo dé, usa ESE número como recipientNumber (ejemplo: +593984679525).
+Cuando te lo dé, usa ESE número como recipientNumber (ejemplo: +593991234567).
 NO uses el ID ${leadPhoneNumber} como número de teléfono.]\n\n${prompt}`;
             }
             // 🔥🔥🔥 FIN DEL CÓDIGO MODIFICADO 🔥🔥🔥
@@ -1128,23 +899,11 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
                 console.log(`🚀 Executing function: ${funcName}`);
 
                 try {
-                    if (funcName === 'addCustomerContactAndProjectToCRM') {
-                        let phoneToUse = leadPhoneNumber;
+                    const phoneToUse = resolverTelefonoLead(functionArguments.recipientNumber, leadPhoneNumber, platform);
 
-                        if (functionArguments.recipientNumber &&
-                            functionArguments.recipientNumber !== leadPhoneNumber &&
-                            functionArguments.recipientNumber.match(/^\+?[0-9]{10,15}$/)) {
-                            phoneToUse = functionArguments.recipientNumber;
-                            console.log('[addCustomer] ✅ Using phone number from assistant:', phoneToUse);
-                        } else {
-                            console.log('[addCustomer] ✅ Using lead phone number (message sender):', phoneToUse);
-                        }
-
-                        if (phoneToUse === SALES_MAN) {
-                            console.error('[addCustomer] ❌ CRITICAL ERROR: Assistant provided SALES_MAN number!');
-                            phoneToUse = leadPhoneNumber;
-                        }
-
+                    if (!phoneToUse) {
+                        output = "Error: falta un número de celular válido del cliente. Pídeselo antes de continuar.";
+                    } else if (funcName === 'addCustomerContactAndProjectToCRM') {
                         output = await addCustomerContactAndProjectToCRM(
                             phone_no_id,
                             token,
@@ -1154,25 +913,10 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
                             functionArguments.email || '',
                             functionArguments.projectName,
                             functionArguments.comments || '',
-                            functionArguments.conversationHistory || []
+                            functionArguments.conversationHistory || [],
+                            leadPhoneNumber
                         );
                     } else if (funcName === 'sendApptNotificationToSalesMan') {
-                        let phoneToUse = leadPhoneNumber;
-
-                        if (functionArguments.recipientNumber &&
-                            functionArguments.recipientNumber !== leadPhoneNumber &&
-                            functionArguments.recipientNumber.match(/^\+?[0-9]{10,15}$/)) {
-                            phoneToUse = functionArguments.recipientNumber;
-                            console.log('[sendAppt] ✅ Using phone number from assistant:', phoneToUse);
-                        } else {
-                            console.log('[sendAppt] ✅ Using lead phone number (message sender):', phoneToUse);
-                        }
-
-                        if (phoneToUse === SALES_MAN) {
-                            console.error('[sendAppt] ❌ CRITICAL ERROR: Assistant provided SALES_MAN number!');
-                            phoneToUse = leadPhoneNumber;
-                        }
-
                         output = await sendApptNotificationToSalesMan(
                             phone_no_id,
                             token,
@@ -1181,7 +925,8 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
                             functionArguments.date,
                             functionArguments.time,
                             functionArguments.projectName,
-                            platform
+                            platform,
+                            leadPhoneNumber
                         );
                     }
 
@@ -1210,14 +955,10 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
 
         console.log('📤 Submitting function outputs via responses.create()...');
 
-        // 🔥 Encadenamos con previous_response_id = currentResponse.id para
-        // que el modelo "recuerde" que él mismo pidió estas funciones y
-        // reciba sus resultados. No reenviamos `instructions` aquí porque
-        // previous_response_id ya mantiene el contexto de esta misma cadena;
-        // las instructions de nivel superior solo son necesarias en el
-        // primer mensaje de cada turno de usuario (ya las mandamos arriba).
+        // Las instructions NO se heredan con previous_response_id: hay que reenviarlas.
         currentResponse = await openai.responses.create({
             model: OPENAI_MODEL,
+            instructions: SYSTEM_INSTRUCTIONS,
             previous_response_id: currentResponse.id,
             input: functionOutputs,
             tools: TOOLS,
@@ -1331,6 +1072,19 @@ app.post("/webhook", async (req, res) => {
                 console.log('[WhatsApp] 📨 Message received from LEAD:', from);
                 console.log('[WhatsApp] 💬 Message body:', msg_body);
 
+                if (from === ADMIN_PHONE && msg_body.trim().toLowerCase() === 'reiniciar') {
+                    res.sendStatus(200);
+                    await reiniciarConversacion(from);
+                    await axios.post(
+                        `https://graph.facebook.com/v18.0/${phone_no_id}/messages`,
+                        { messaging_product: 'whatsapp', to: from, text: { body: 'Conversación reiniciada ✅' } },
+                        { headers: { Authorization: `Bearer ${token}` } }
+                    ).catch(e => console.error('❌ Error confirmando reinicio:', e.message));
+                    return;
+                }
+
+                capturarCampana(from, msg_body);
+
                 if (from == FOLLOWUP_MESSAGES_TRIGGER_NUMBER) {
                     if (msg_body == FOLLOWUP_MESSAGES_TRIGGER_COMMAND) {
                         const followUpFunctionResponse = await followUpFunction(phone_no_id, token);
@@ -1351,6 +1105,10 @@ app.post("/webhook", async (req, res) => {
                 scheduleProcessing(from, phone_no_id, token, 'whatsapp');
 
             } else {
+                const estado = body_param.entry?.[0]?.changes?.[0]?.value?.statuses?.[0];
+                if (estado?.status === 'failed') {
+                    console.error(`❌ WhatsApp NO entregó el mensaje a ${estado.recipient_id}:`, JSON.stringify(estado.errors));
+                }
                 console.log('[WhatsApp] ℹ️ Non-message webhook (status/delivery), ignoring');
                 res.sendStatus(200);
             }
@@ -1383,6 +1141,7 @@ app.post("/webhook", async (req, res) => {
 
                 console.log(`[${platform}] 📨 Message received from LEAD ID:`, senderId);
                 console.log(`[${platform}] 💬 Message body:`, messageText);
+                capturarCampana(senderId, messageText);
 
                 initializeQueue(senderId);
                 userQueues.get(senderId).messages.push({ text: messageText });
