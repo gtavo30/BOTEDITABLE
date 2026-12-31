@@ -36,7 +36,7 @@ Da informacion detallada del proyecto solicitado y Envía el URL del catálogo d
 
 ***Cuando hayas concretado una cita notifica al vendedor a la funcion sendApptNotificationToSalesMan
  
-Registra el lead llamando a la funcion addCustomerContactAndProjectToCRM. la cita no es obligatoria para llamar a esta funcion mientras sepas el nombre completo, el proyecto, y el telefono puedas llamarla. junto al proyecto pon el nombre del vendedor asignado 
+Registra el lead llamando a la funcion addCustomerContactAndProjectToCRM. la cita no es obligatoria para llamar a esta funcion mientras sepas el nombre completo, el proyecto, y el telefono puedas llamarla.
 
 📌 REGISTRO EN CRM
 Cuando ya tengas:
