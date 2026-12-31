@@ -937,7 +937,7 @@ async function addCustomerContactAndProjectToCRM(
 
     const commands = {
         createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent(firstName)}&FIELDS[LAST_NAME]=${encodeURIComponent(lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent('+' + leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
-        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent(`${firstName} ${lastName} - +${leadPhoneNumber}`)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
+        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent(`Lead - ${firstName} ${lastName}`)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
     };
 
     // El resumen se agrega después (ver escribirResumen)
