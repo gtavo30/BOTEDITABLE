@@ -130,10 +130,198 @@ async function obtenerVendedor(telefono, proyecto) {
 function capturarCampana(userId, texto) {
     const match = String(texto || '').match(/\bAD[\s\-_:#]*(\d{3,})\b/i);
     if (match && !campanas[userId]) {
-        campanas[userId] = `AD ${match[1]}`;
+        campanas[userId] = etiquetaCampana(`AD ${match[1]}`);
         guardarJson('campanas.json', campanas);
         console.log(`📊 Campaña detectada para ${userId}: ${campanas[userId]}`);
     }
+}
+
+// =====================================================================
+// SEGUIMIENTO DEL LEAD: negociación, producto, etapa de cita y resumen
+// =====================================================================
+const seguimiento = leerJson('leads.json', {});
+const temporizadoresResumen = new Map();
+const MINUTOS_RESUMEN = Number(process.env.MINUTOS_RESUMEN) || 10;
+const guardarSeguimiento = () => guardarJson('leads.json', seguimiento);
+
+async function bitrix(metodo, datos) {
+    const res = await axios({
+        method: 'POST',
+        url: `${BITRIX_WEBHOOK_BASE.replace(/\/$/, '')}/${metodo}.json`,
+        data: datos,
+        headers: { 'Content-Type': 'application/json' },
+        timeout: 15000
+    });
+    return res.data?.result;
+}
+const detalle = (error) => JSON.stringify(error.response?.data || error.message);
+const normalizar = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+async function agregarProducto(dealId, proyecto) {
+    try {
+        const productos = await bitrix('crm.product.list', { select: ['ID', 'NAME'] }) || [];
+        const buscado = normalizar(proyecto);
+        const producto = productos.find(x => buscado && buscado.includes(normalizar(x.NAME)));
+        if (!producto) {
+            console.log(`⚠️ No hay un producto en Bitrix para el proyecto "${proyecto}"`);
+            return;
+        }
+        await bitrix('crm.deal.productrows.set', { id: dealId, rows: [{ PRODUCT_ID: producto.ID, PRICE: 0, QUANTITY: 1 }] });
+        console.log(`🏠 Producto "${producto.NAME}" agregado a la negociación ${dealId}`);
+    } catch (error) {
+        console.error('⚠️ No se pudo agregar el producto:', detalle(error));
+    }
+}
+
+async function moverAGestionDeCita(dealId) {
+    try {
+        const deal = await bitrix('crm.deal.get', { id: dealId });
+        const categoria = Number(deal.CATEGORY_ID) || 0;
+        const etapas = await bitrix('crm.status.list', {
+            filter: { ENTITY_ID: categoria ? `DEAL_STAGE_${categoria}` : 'DEAL_STAGE' },
+            order: { SORT: 'ASC' }
+        }) || [];
+        const destino = etapas.find(e => /gesti.*cita/.test(normalizar(e.NAME)));
+        if (!destino) {
+            console.error('⚠️ No encontré la etapa de gestión de cita. Etapas:', etapas.map(e => e.NAME).join(' | '));
+            return;
+        }
+        // Nunca retrocede una negociación que ya está más adelante
+        const actual = etapas.find(e => e.STATUS_ID === deal.STAGE_ID);
+        if (actual && Number(actual.SORT) >= Number(destino.SORT)) return;
+        await bitrix('crm.deal.update', { id: dealId, fields: { STAGE_ID: destino.STATUS_ID } });
+        console.log(`📅 Negociación ${dealId} movida a "${destino.NAME}"`);
+    } catch (error) {
+        console.error('⚠️ No se pudo cambiar la etapa:', detalle(error));
+    }
+}
+
+// Si un deploy borró leads.json, busca la negociación por el teléfono
+async function buscarNegociacion(telefono) {
+    try {
+        const contactos = await bitrix('crm.contact.list', { filter: { PHONE: '+' + telefono }, select: ['ID'], order: { ID: 'DESC' } });
+        if (!contactos?.length) return null;
+        const deals = await bitrix('crm.deal.list', { filter: { CONTACT_ID: contactos[0].ID, CLOSED: 'N' }, select: ['ID'], order: { ID: 'DESC' } });
+        return deals?.[0]?.ID || null;
+    } catch (error) {
+        console.error('⚠️ No se pudo buscar la negociación:', detalle(error));
+        return null;
+    }
+}
+
+async function registrarCita(senderId, telefono) {
+    const lead = seguimiento[senderId] || (seguimiento[senderId] = {});
+    lead.citaNueva = true;
+    lead.dealId = lead.dealId || await buscarNegociacion(telefono);
+    // Si todavía no hay negociación, se mueve apenas se registre
+    if (lead.dealId) await moverAGestionDeCita(lead.dealId);
+    else lead.citaPendiente = true;
+    guardarSeguimiento();
+}
+
+// El resumen se pide aparte al modelo, con toda la conversación, sin alterarla
+async function escribirResumen(userId) {
+    clearTimeout(temporizadoresResumen.get(userId));
+    temporizadoresResumen.delete(userId);
+    const lead = seguimiento[userId];
+    if (!lead?.dealId) return;
+    lead.citaNueva = false;
+
+    const anterior = lead.resumen;
+    let texto = '';
+    try {
+        const previousResponseId = responseIdCache.get(userId);
+        if (previousResponseId) {
+            const respuesta = await openai.responses.create({
+                model: OPENAI_MODEL,
+                instructions: 'Eres un asistente interno que escribe notas para el CRM. No le hablas al cliente. Usa solo lo que aparece en la conversación.',
+                previous_response_id: previousResponseId,
+                input: (anterior
+                    ? `Ya existe este resumen en el CRM:\n${anterior}\n\nEscribe SOLO las novedades posteriores. Si no hay nada relevante, responde exactamente SIN NOVEDADES.`
+                    : 'Escribe el resumen de esta conversación para el vendedor.')
+                    + '\nPárrafos cortos, sin viñetas: proyecto, preguntas del cliente, qué se le envió (catálogo, video, ubicación), cita, objeciones, nivel de interés y próximos pasos.'
+            });
+            texto = String(respuesta.output_text || '').trim();
+        }
+    } catch (error) {
+        console.error('⚠️ No se pudo generar el resumen:', error.message);
+    }
+    if (!texto && !anterior) texto = lead.comentarios || '';
+    if (!texto || /^SIN NOVEDADES/i.test(texto)) return;
+
+    try {
+        const campana = campanas[userId];
+        const titulo = (campana ? `📊 CAMPAÑA: ${campana}\n\n` : '') + (anterior ? '📋 NOVEDADES:\n\n' : '📋 RESUMEN DE CONVERSACIÓN:\n\n');
+        await bitrix('crm.timeline.comment.add', { fields: { ENTITY_ID: lead.dealId, ENTITY_TYPE: 'deal', COMMENT: titulo + texto } });
+        lead.resumen = anterior ? `${anterior}\n${texto}` : texto;
+        guardarSeguimiento();
+        console.log(`📋 Resumen agregado a la negociación ${lead.dealId}`);
+    } catch (error) {
+        console.error('⚠️ No se pudo guardar el resumen:', detalle(error));
+    }
+}
+
+// Se llama después de cada respuesta: 10 minutos sin mensajes, o de inmediato si hubo cita
+function programarResumen(userId) {
+    const lead = seguimiento[userId];
+    if (!lead?.dealId) return;
+    clearTimeout(temporizadoresResumen.get(userId));
+    if (lead.citaNueva) return escribirResumen(userId);
+    temporizadoresResumen.set(userId, setTimeout(() => escribirResumen(userId), MINUTOS_RESUMEN * 60 * 1000));
+}
+
+// Nombre del anuncio según la lista "AD 1234 = utm" de sofia-instructions.txt
+function etiquetaCampana(codigo) {
+    const numero = codigo.replace(/\D/g, '');
+    const linea = SYSTEM_INSTRUCTIONS.match(new RegExp(`^[ \\t]*AD[ \\t_-]*${numero}[ \\t]*=[ \\t]*(.+?)[ \\t\\r]*$`, 'im'));
+    return linea ? `${codigo} (${linea[1]})` : codigo;
+}
+
+async function enviarMensaje(userId, texto, phone_no_id, token, platform) {
+    if (platform !== 'whatsapp') return sendMessageToFacebook(userId, texto, token);
+    await axios({
+        method: "POST",
+        url: `https://graph.facebook.com/v18.0/${phone_no_id}/messages?access_token=${token}`,
+        data: { messaging_product: "whatsapp", to: userId, text: { body: texto } },
+        headers: { "Content-Type": "application/json" }
+    });
+}
+
+// Parte la respuesta en mensajes. Si el modelo olvida la marca, se detecta por el texto.
+const ESPERA_CITA_MS = (Number(process.env.SEGUNDOS_ANTES_DE_CITA) || 60) * 1000;
+const citasPorProponer = new Map();
+
+function partirRespuesta(respuesta) {
+    let texto = String(respuesta);
+    if (!texto.includes('[[SEPARAR]]') && /soy Sof[ií]a/i.test(texto)) {
+        texto = texto.replace(/\s+(?=¿Me (podr[ií]as|puedes|das)[^?]*nombre)/i, '[[SEPARAR]]');
+    }
+    if (!texto.includes('[[ESPERA]]') && /https?:\/\//.test(texto)) {
+        const m = texto.match(/\n\s*(?=Ser[ií]a ideal|¿Te gustar[ií]a (agendar|visitar|coordinar))/i);
+        if (m && m.index > texto.indexOf('http')) texto = texto.slice(0, m.index) + '[[ESPERA]]' + texto.slice(m.index);
+    }
+    const limpiar = (t) => t.split('[[SEPARAR]]').map(x => x.replace(/\[\[[A-Z]+\]\]/g, '').trim()).filter(Boolean);
+    const [ahora, ...resto] = texto.split('[[ESPERA]]');
+    return { ahora: limpiar(ahora), despues: limpiar(resto.join('\n')) };
+}
+
+async function enviarRespuesta(userId, respuesta, phone_no_id, token, platform) {
+    const { ahora, despues } = partirRespuesta(respuesta);
+    for (const [n, parte] of ahora.entries()) {
+        if (n > 0) await delay(1500);
+        await enviarMensaje(userId, parte, phone_no_id, token, platform);
+    }
+    if (!despues.length) return;
+    // Si el cliente escribe antes, se cancela (ver scheduleProcessing)
+    citasPorProponer.set(userId, setTimeout(async () => {
+        citasPorProponer.delete(userId);
+        try {
+            for (const parte of despues) await enviarMensaje(userId, parte, phone_no_id, token, platform);
+            console.log(`✅ Propuesta de cita enviada a ${userId}`);
+        } catch (error) {
+            console.error('❌ No se pudo enviar la propuesta de cita:', error.message);
+        }
+    }, ESPERA_CITA_MS));
 }
 
 // En WhatsApp el teléfono del lead es SIEMPRE el del remitente.
@@ -154,6 +342,10 @@ async function reiniciarConversacion(userId) {
     responseIdCache.delete(userId);
     delete reparto.leads[userId];
     delete campanas[userId];
+    delete seguimiento[userId];
+    clearTimeout(citasPorProponer.get(userId));
+    clearTimeout(temporizadoresResumen.get(userId));
+    guardarSeguimiento();
     guardarJson('reparto_vendedores.json', reparto);
     guardarJson('campanas.json', campanas);
     const usuarios = leerJson('users_threads.json', []);
@@ -198,6 +390,13 @@ setInterval(() => {
 // a propósito para que Sofía nunca atienda sin instrucciones.
 const SYSTEM_INSTRUCTIONS = fsSync.readFileSync(path.join(__dirname, 'sofia-instructions.txt'), 'utf8').trim();
 if (!SYSTEM_INSTRUCTIONS) throw new Error('sofia-instructions.txt está vacío');
+
+// Marcas internas para partir mensajes. El cliente nunca las ve (ver enviarRespuesta).
+const REGLAS_DE_ENVIO = `
+
+REGLAS TÉCNICAS DE ENVÍO (marcas internas del sistema):
+1. En tu primer mensaje, escribe [[SEPARAR]] entre tu presentación y el pedido del nombre.
+2. Cuando envíes enlaces (catálogo, video o ubicación) y además propongas la visita o cita, escribe [[ESPERA]] justo antes de la propuesta.`;
 
 // 🔥 MIGRACIÓN: formato de tools para Responses API.
 // Diferencia clave vs Assistants/Chat Completions: aquí NO se envuelve en
@@ -395,22 +594,10 @@ async function processMessageQueue(userId, phone_no_id, token, platform = 'whats
         
         console.log(`🤖 Assistant response for ${userId}:`, assistantResponse);
         
-        if (platform === 'whatsapp') {
-            await axios({
-                method: "POST",
-                url: `https://graph.facebook.com/v13.0/${phone_no_id}/messages?access_token=${token}`,
-                data: {
-                    messaging_product: "whatsapp",
-                    to: userId,
-                    text: { body: assistantResponse }
-                },
-                headers: { "Content-Type": "application/json" }
-            });
-        } else {
-            await sendMessageToFacebook(userId, assistantResponse, token);
-        }
+        await enviarRespuesta(userId, assistantResponse, phone_no_id, token, platform);
         
         console.log(`✅ Response sent to ${userId}`);
+        Promise.resolve(programarResumen(userId)).catch(e => console.error('⚠️ Resumen:', e.message));
         
     } catch (error) {
         console.error(`❌ Error processing messages for ${userId}:`, error.message);
@@ -462,6 +649,8 @@ setInterval(() => {
 
 // 🔥 Programar procesamiento con debounce
 function scheduleProcessing(userId, phone_no_id, token, platform) {
+    clearTimeout(temporizadoresResumen.get(userId));
+    clearTimeout(citasPorProponer.get(userId));
     if (userTimers.has(userId)) {
         clearTimeout(userTimers.get(userId));
         console.log(`⏰ Reset timer for ${userId} - waiting for more messages...`);
@@ -560,7 +749,7 @@ const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumbe
         const parameters = [recipientName, '+' + leadPhoneNumber, date, time, projectName]
             .map(v => ({ type: 'text', text: limpio(v) }));
 
-        const enviar = async (destino, etiqueta) => {
+        const enviar = async (destino, etiqueta, parametros = parameters) => {
             try {
                 const response = await axios.post(
                     `https://graph.facebook.com/v18.0/${phoneId}/messages`,
@@ -571,7 +760,7 @@ const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumbe
                         template: {
                             name: 'salesman_appoimant_contact',
                             language: { code: 'es' },
-                            components: [{ type: 'body', parameters }]
+                            components: [{ type: 'body', parameters: parametros }]
                         }
                     },
                     { headers: { Authorization: `Bearer ${whatsappToken}`, 'Content-Type': 'application/json' } }
@@ -585,9 +774,12 @@ const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumbe
         };
 
         const enviadoVendedor = await enviar(seller.celular, seller.nombre);
-        const enviadoAdmin = seller.celular === ADMIN_PHONE ? enviadoVendedor : await enviar(ADMIN_PHONE, 'administrador');
+        const enviadoAdmin = seller.celular === ADMIN_PHONE ? enviadoVendedor : await enviar(ADMIN_PHONE, 'administrador',
+            parameters.map((p, i) => i === 4 ? { ...p, text: `${p.text} - ${seller.nombre}` } : p));
 
         if (!enviadoVendedor && !enviadoAdmin) return "Error notifying salesman";
+
+        await registrarCita(senderId, leadPhoneNumber);
 
         const usuarios = leerJson('users_threads.json', []);
         const usuario = usuarios.find(u => u['customer phone number'] === senderId);
@@ -640,20 +832,16 @@ async function addCustomerContactAndProjectToCRM(
     const campana = campanas[senderId];
     console.log(`👤 Project: ${projectName} → ${seller.nombre} (ID ${assignedUserId}) | Campaña: ${campana || 'sin código'}`);
 
-    const dealComment = campana ? `${projectName} | CAMPAÑA: ${campana}` : projectName;
+    const dealComment = [`Cliente: ${firstName} ${lastName}`, `Teléfono: +${leadPhoneNumber}`, projectName, campana && `CAMPAÑA: ${campana}`].filter(Boolean).join(' | ');
 
     const commands = {
-        createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent('')}&FIELDS[LAST_NAME]=${encodeURIComponent(firstName + ' ' + lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent('+' + leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
-        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent('Lead - ' + firstName + ' ' + lastName)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
+        createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent(firstName)}&FIELDS[LAST_NAME]=${encodeURIComponent(lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent('+' + leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
+        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent(`${firstName} ${lastName} - +${leadPhoneNumber}`)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
     };
 
-    if (comments) {
-        const summaryText = (campana ? `📊 CAMPAÑA: ${campana}\n\n` : '') + '📋 RESUMEN DE CONVERSACIÓN:\n\n' + comments;
-        commands.addSummary = `crm.timeline.comment.add?fields[ENTITY_ID]=$result[createDeal]&fields[ENTITY_TYPE]=deal&fields[COMMENT]=${encodeURIComponent(summaryText)}`;
-    } else {
-        const defaultNote = 'Lead registrado desde WhatsApp. Proyecto: ' + dealComment;
-        commands.addNote = `crm.timeline.comment.add?fields[ENTITY_ID]=$result[createDeal]&fields[ENTITY_TYPE]=deal&fields[COMMENT]=${encodeURIComponent(defaultNote)}`;
-    }
+    // El resumen se agrega después (ver escribirResumen)
+    const defaultNote = 'Lead registrado desde WhatsApp. ' + dealComment;
+    commands.addNote = `crm.timeline.comment.add?fields[ENTITY_ID]=$result[createDeal]&fields[ENTITY_TYPE]=deal&fields[COMMENT]=${encodeURIComponent(defaultNote)}`;
 
     const params = new URLSearchParams();
     params.set('halt', '0');
@@ -682,6 +870,12 @@ async function addCustomerContactAndProjectToCRM(
             console.log('✅✅✅ DEAL CREATED! Deal ID:', dealId);
             console.log('👤✅ Lead assigned to salesperson ID:', assignedUserId);
             
+            const previo = seguimiento[senderId];
+            seguimiento[senderId] = { dealId, comentarios: comments, citaNueva: previo?.citaPendiente || false };
+            guardarSeguimiento();
+            await agregarProducto(dealId, projectName);
+            if (previo?.citaPendiente) await moverAGestionDeCita(dealId);
+
             console.log('🎉🎉🎉 CRM REGISTRATION COMPLETED SUCCESSFULLY!');
             return "The customer contact has been saved - don't tell the customer about that it's just for our backend";
         } else {
@@ -798,7 +992,7 @@ NO uses el ID ${leadPhoneNumber} como número de teléfono.]\n\n${prompt}`;
 
             const requestParams = {
                 model: OPENAI_MODEL,
-                instructions: SYSTEM_INSTRUCTIONS,
+                instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO,
                 input: enhancedPrompt,
                 tools: TOOLS,
             };
@@ -958,7 +1152,7 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
         // Las instructions NO se heredan con previous_response_id: hay que reenviarlas.
         currentResponse = await openai.responses.create({
             model: OPENAI_MODEL,
-            instructions: SYSTEM_INSTRUCTIONS,
+            instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO,
             previous_response_id: currentResponse.id,
             input: functionOutputs,
             tools: TOOLS,
