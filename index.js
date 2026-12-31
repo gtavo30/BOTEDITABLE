@@ -680,8 +680,17 @@ async function processMessageQueue(userId, phone_no_id, token, platform = 'whats
         
         queue.messages = [];
         
+        // Si es la respuesta de un lead frío, actualiza Bitrix y agrega el contexto
+        const frio = platform === 'whatsapp'
+            ? await seguimientoFrio.alRecibirMensaje(userId, combinedMessage)
+            : { mensaje: combinedMessage };
+        if (frio.respuesta) {
+            await enviarMensaje(userId, frio.respuesta, phone_no_id, token, platform);
+            return;
+        }
+
         const assistantResponse = await getAssistantResponse(
-            combinedMessage,
+            frio.mensaje,
             phone_no_id,
             token,
             userId,
@@ -767,6 +776,13 @@ function scheduleProcessing(userId, phone_no_id, token, platform) {
     const queue = userQueues.get(userId);
     console.log(`⏰ Timer set for ${userId} - will process ${queue.messages.length} message(s) in 20 seconds`);
 }
+
+// Seguimiento a leads fríos (ver seguimientoFrio.js). Apagado si SEGUIMIENTO_ACTIVO no es "si".
+const seguimientoFrio = require('./seguimientoFrio')({
+    app, bitrix, openai, modelo: OPENAI_MODEL, seguimiento, guardarSeguimiento,
+    responseIdCache, saveThreadToFile, soloDigitos, normalizar,
+    vendedores: [...VENDEDORES_VILLA_VENETTO, VENDEDOR_OTROS], adminPhone: ADMIN_PHONE
+});
 
 app.listen(8000 || process.env.PORT, async () => {
     console.log("🚀 Webhook is listening");
@@ -1201,6 +1217,8 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
 
                     if (!phoneToUse) {
                         output = "Error: falta un número de celular válido del cliente. Pídeselo antes de continuar.";
+                    } else if (funcName === 'addCustomerContactAndProjectToCRM' && seguimiento[leadPhoneNumber]?.reactivado) {
+                        output = "El cliente ya está registrado. Continúa la conversación sin mencionarlo.";
                     } else if (funcName === 'addCustomerContactAndProjectToCRM') {
                         output = await addCustomerContactAndProjectToCRM(
                             phone_no_id,
@@ -1355,6 +1373,12 @@ app.post("/webhook", async (req, res) => {
                     return;
                 }
                 
+                // Los botones de las plantillas llegan como "button": se tratan como texto
+                if (messageType === 'button' && seguimientoFrio.activo()) {
+                    messageData.text = { body: messageData.button?.text || '' };
+                    messageType = 'text';
+                }
+
                 if (messageType !== 'text') {
                     console.log(`[WhatsApp] ⚠️ Ignoring non-text message type: ${messageType}`);
                     return res.sendStatus(200);
@@ -1407,6 +1431,7 @@ app.post("/webhook", async (req, res) => {
                 const estado = body_param.entry?.[0]?.changes?.[0]?.value?.statuses?.[0];
                 if (estado?.status === 'failed') {
                     console.error(`❌ WhatsApp NO entregó el mensaje a ${estado.recipient_id}:`, JSON.stringify(estado.errors));
+                    seguimientoFrio.alFallarEntrega(estado.id);
                 }
                 console.log('[WhatsApp] ℹ️ Non-message webhook (status/delivery), ignoring');
                 res.sendStatus(200);
