@@ -209,13 +209,18 @@ async function buscarNegociacion(telefono) {
     }
 }
 
-async function registrarCita(senderId, telefono) {
+async function registrarCita(senderId, telefono, cita) {
     const lead = seguimiento[senderId] || (seguimiento[senderId] = {});
     lead.citaNueva = true;
+    lead.conCita = true;
+    lead.cita = cita;
+    clearTimeout(temporizadoresInsistencia.get(senderId));
     lead.dealId = lead.dealId || await buscarNegociacion(telefono);
     // Si todavía no hay negociación, se mueve apenas se registre
-    if (lead.dealId) await moverAGestionDeCita(lead.dealId);
-    else lead.citaPendiente = true;
+    if (lead.dealId) {
+        await moverAGestionDeCita(lead.dealId);
+        await crearRecordatorio(lead);
+    } else lead.citaPendiente = true;
     guardarSeguimiento();
 }
 
@@ -324,6 +329,92 @@ async function enviarRespuesta(userId, respuesta, phone_no_id, token, platform) 
     }, ESPERA_CITA_MS));
 }
 
+// La fecha va en cada llamada para que "mañana" o "el sábado" sean un día concreto
+function fechaActual() {
+    const ahora = new Intl.DateTimeFormat('es-EC', { timeZone: 'America/Guayaquil', dateStyle: 'full', timeStyle: 'short', hour12: false }).format(new Date());
+    return `\n\nFECHA Y HORA ACTUAL EN ECUADOR: ${ahora}. Úsala para convertir "mañana" o "el sábado" en fechaHora. Si el día u hora de la cita no están claros o caen fuera del horario de visitas, confírmalos con el cliente antes de agendar.`;
+}
+
+// Actividad "Confirmar cita" en la negociación, con aviso antes de la hora
+const MINUTOS_RECORDATORIO = Number(process.env.MINUTOS_RECORDATORIO) || 60;
+
+function fechaDeCita(fechaHora) {
+    const m = String(fechaHora || '').match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
+    if (m) {
+        const iso = `${m[1]}T${m[2]}:00-05:00`;
+        if (new Date(iso).getTime() > Date.now()) return { deadline: iso, confirmada: true };
+    }
+    // Sin hora clara: mañana a las 9:00 de Ecuador
+    const manana = new Date(Date.now() - 5 * 3600000 + 86400000).toISOString().slice(0, 10);
+    return { deadline: `${manana}T09:00:00-05:00`, confirmada: false };
+}
+
+async function crearRecordatorio(lead) {
+    const cita = lead.cita;
+    if (!cita || !lead.dealId) return;
+    try {
+        const deal = await bitrix('crm.deal.get', { id: lead.dealId });
+        const { deadline, confirmada } = fechaDeCita(cita.fechaHora);
+        const datos = {
+            ownerTypeId: 2,
+            ownerId: lead.dealId,
+            deadline,
+            title: `${confirmada ? 'Confirmar cita' : 'Confirmar horario de cita'} - ${cita.nombre} - ${cita.proyecto}`,
+            description: `Cliente: ${cita.nombre}\nTeléfono: +${cita.telefono}\nPidió: ${cita.texto}`,
+            responsibleId: Number(deal?.ASSIGNED_BY_ID || cita.userId),
+            pingOffsets: [MINUTOS_RECORDATORIO]
+        };
+        if (lead.actividadId) {
+            await bitrix('crm.activity.todo.update', { id: lead.actividadId, ...datos });
+        } else {
+            lead.actividadId = (await bitrix('crm.activity.todo.add', datos))?.id;
+        }
+        guardarSeguimiento();
+        console.log(`⏰ Recordatorio ${lead.actividadId} en la negociación ${lead.dealId}: ${deadline}`);
+    } catch (error) {
+        console.error('⚠️ No se pudo crear el recordatorio:', detalle(error));
+    }
+}
+
+// Una sola insistencia si el cliente deja de responder y no hay cita
+const MINUTOS_INSISTENCIA = Number(process.env.MINUTOS_INSISTENCIA) || 10;
+const temporizadoresInsistencia = new Map();
+
+function programarInsistencia(userId, phone_no_id, token, platform) {
+    clearTimeout(temporizadoresInsistencia.get(userId));
+    const lead = seguimiento[userId];
+    if (lead?.insistido || lead?.conCita) return;
+    const espera = MINUTOS_INSISTENCIA * 60000 + (citasPorProponer.has(userId) ? ESPERA_CITA_MS : 0);
+    temporizadoresInsistencia.set(userId, setTimeout(() => insistir(userId, phone_no_id, token, platform), espera));
+}
+
+async function insistir(userId, phone_no_id, token, platform) {
+    temporizadoresInsistencia.delete(userId);
+    const previousResponseId = responseIdCache.get(userId);
+    const clienteEscribio = () => userTimers.has(userId) || userQueues.get(userId)?.processing || responseIdCache.get(userId) !== previousResponseId;
+    const lead = seguimiento[userId] || (seguimiento[userId] = {});
+    if (!previousResponseId || lead.insistido || lead.conCita || clienteEscribio()) return;
+
+    try {
+        const respuesta = await openai.responses.create({
+            model: OPENAI_MODEL,
+            instructions: SYSTEM_INSTRUCTIONS + fechaActual(),
+            previous_response_id: previousResponseId,
+            input: `[SYSTEM: El cliente no ha respondido en ${MINUTOS_INSISTENCIA} minutos. Escribe UN solo mensaje corto y amable, relacionado con lo último que se habló, invitando a continuar o a agendar una visita. No repitas enlaces ni precios. Responde exactamente NO_INSISTIR si dijo que no le interesa, pidió que no le escriban, se despidió, busca algo que no ofrecemos o preguntaba por empleo.]`
+        });
+        const texto = String(respuesta.output_text || '').replace(/\[\[[A-Z]+\]\]/g, ' ').trim();
+        if (!texto || /NO_INSISTIR/i.test(texto) || clienteEscribio()) return;
+
+        await enviarMensaje(userId, texto, phone_no_id, token, platform);
+        lead.insistido = true;
+        guardarSeguimiento();
+        await saveThreadToFile(userId, respuesta.id);
+        console.log(`🔔 Insistencia enviada a ${userId}`);
+    } catch (error) {
+        console.error('⚠️ No se pudo insistir:', error.response?.data ? detalle(error) : error.message);
+    }
+}
+
 // En WhatsApp el teléfono del lead es SIEMPRE el del remitente.
 // En Messenger/Instagram es el que dio el cliente.
 function resolverTelefonoLead(numeroDelModelo, senderId, platform) {
@@ -343,6 +434,7 @@ async function reiniciarConversacion(userId) {
     delete reparto.leads[userId];
     delete campanas[userId];
     delete seguimiento[userId];
+    clearTimeout(temporizadoresInsistencia.get(userId));
     clearTimeout(citasPorProponer.get(userId));
     clearTimeout(temporizadoresResumen.get(userId));
     guardarSeguimiento();
@@ -455,6 +547,10 @@ const TOOLS = [
         parameters: {
             type: "object",
             properties: {
+                fechaHora: {
+                    type: "string",
+                    description: "Fecha y hora de la cita en formato ISO, hora de Ecuador (ejemplo: 2027-01-02T10:00:00-05:00), calculada con la FECHA Y HORA ACTUAL. Déjalo vacío si el cliente no dio día y hora claros."
+                },
                 recipientNumber: {
                     type: "string",
                     description: "OBLIGATORIO: Número de teléfono del cliente en formato +593XXXXXXXXX. REGLAS: (1) Para WhatsApp: usa EXACTAMENTE el número que aparece en [SYSTEM: El número de teléfono de este cliente es: ...] al inicio del mensaje. COPIA Y PEGA ese número, NO inventes. (2) Para Messenger/Instagram: usa el número que el cliente te proporcionó en la conversación después de que se lo pediste. Nunca inventes números."
@@ -595,6 +691,7 @@ async function processMessageQueue(userId, phone_no_id, token, platform = 'whats
         console.log(`🤖 Assistant response for ${userId}:`, assistantResponse);
         
         await enviarRespuesta(userId, assistantResponse, phone_no_id, token, platform);
+        programarInsistencia(userId, phone_no_id, token, platform);
         
         console.log(`✅ Response sent to ${userId}`);
         Promise.resolve(programarResumen(userId)).catch(e => console.error('⚠️ Resumen:', e.message));
@@ -649,6 +746,7 @@ setInterval(() => {
 
 // 🔥 Programar procesamiento con debounce
 function scheduleProcessing(userId, phone_no_id, token, platform) {
+    clearTimeout(temporizadoresInsistencia.get(userId));
     clearTimeout(temporizadoresResumen.get(userId));
     clearTimeout(citasPorProponer.get(userId));
     if (userTimers.has(userId)) {
@@ -730,7 +828,7 @@ const followUpFunction = async (phone_no_id, token) => {
 };
 
 // 🚨🚨🚨 FUNCIÓN DE NOTIFICACIÓN DE CITAS - CON LOGS SÚPER VISIBLES 🚨🚨🚨
-const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumber, recipientName, date, time, projectName, platform = 'whatsapp', senderId = leadPhoneNumber) => {
+const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumber, recipientName, date, time, projectName, platform = 'whatsapp', senderId = leadPhoneNumber, fechaHora = '') => {
     console.log('🚨 APPOINTMENT NOTIFICATION:', { leadPhoneNumber, recipientName, date, time, projectName, platform });
 
     try {
@@ -779,7 +877,10 @@ const sendApptNotificationToSalesMan = async (phone_no_id, token, leadPhoneNumbe
 
         if (!enviadoVendedor && !enviadoAdmin) return "Error notifying salesman";
 
-        await registrarCita(senderId, leadPhoneNumber);
+        await registrarCita(senderId, leadPhoneNumber, {
+            fechaHora, texto: `${date || ''} ${time || ''}`.trim(), nombre: recipientName,
+            proyecto: projectName, telefono: leadPhoneNumber, userId: seller.userId
+        });
 
         const usuarios = leerJson('users_threads.json', []);
         const usuario = usuarios.find(u => u['customer phone number'] === senderId);
@@ -871,10 +972,13 @@ async function addCustomerContactAndProjectToCRM(
             console.log('👤✅ Lead assigned to salesperson ID:', assignedUserId);
             
             const previo = seguimiento[senderId];
-            seguimiento[senderId] = { dealId, comentarios: comments, citaNueva: previo?.citaPendiente || false };
+            seguimiento[senderId] = { dealId, comentarios: comments, citaNueva: previo?.citaPendiente || false, conCita: previo?.conCita, cita: previo?.cita, insistido: previo?.insistido };
             guardarSeguimiento();
             await agregarProducto(dealId, projectName);
-            if (previo?.citaPendiente) await moverAGestionDeCita(dealId);
+            if (previo?.citaPendiente) {
+                await moverAGestionDeCita(dealId);
+                await crearRecordatorio(seguimiento[senderId]);
+            }
 
             console.log('🎉🎉🎉 CRM REGISTRATION COMPLETED SUCCESSFULLY!');
             return "The customer contact has been saved - don't tell the customer about that it's just for our backend";
@@ -992,7 +1096,7 @@ NO uses el ID ${leadPhoneNumber} como número de teléfono.]\n\n${prompt}`;
 
             const requestParams = {
                 model: OPENAI_MODEL,
-                instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO,
+                instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual(),
                 input: enhancedPrompt,
                 tools: TOOLS,
             };
@@ -1120,7 +1224,8 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
                             functionArguments.time,
                             functionArguments.projectName,
                             platform,
-                            leadPhoneNumber
+                            leadPhoneNumber,
+                            functionArguments.fechaHora
                         );
                     }
 
@@ -1152,7 +1257,7 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
         // Las instructions NO se heredan con previous_response_id: hay que reenviarlas.
         currentResponse = await openai.responses.create({
             model: OPENAI_MODEL,
-            instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO,
+            instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual(),
             previous_response_id: currentResponse.id,
             input: functionOutputs,
             tools: TOOLS,
