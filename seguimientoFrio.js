@@ -167,6 +167,35 @@ module.exports = function crearSeguimientoFrio({
         return { nombre: 'nuestros proyectos', imagen: general };
     }
 
+    // ---------- Lo que Sofía ya sabe del cliente (va en sus instrucciones, ver index.js) ----------
+    const TEXTOS = {
+        frio: 'un mensaje de seguimiento: le recordaste que había consultado por el proyecto y le preguntaste si aún le interesa',
+        formulario: 'un mensaje de bienvenida: te presentaste, le dijiste que recibiste su solicitud de información y le preguntaste si quería conocer precios, financiamiento o agendar una visita'
+    };
+    const resumenDe = (notas) => notas.filter(t => /RESUMEN DE CONVERSACIÓN:|📋 NOVEDADES:/.test(t)).join('\n').slice(-4000);
+
+    function contexto(origen, nombre, proyecto, resumen, noInteresa) {
+        return [
+            'CLIENTE YA CONOCIDO (estas reglas tienen prioridad sobre la estructura de la conversación):',
+            `- Ya le escribiste por WhatsApp ${TEXTOS[origen]}. Lo que escribe ahora es su respuesta a ese mensaje.`,
+            '- NO te presentes, NO saludes como si fuera la primera vez y NO pidas su nombre, apellido ni teléfono. Omite los mensajes 1 y 2.',
+            `- Nombre del cliente: ${nombre}. Proyecto: ${proyecto}.`,
+            '- Ya está registrado en el CRM: no llames a addCustomerContactAndProjectToCRM.',
+            noInteresa
+                ? '- Dijo que no le interesa: agradece y despídete en una frase, sin insistir. Si más adelante vuelve a preguntar, atiéndelo con normalidad.'
+                : '- Continúa directo con lo que pide sobre ese proyecto y guíalo hacia una visita.',
+            resumen && `- Resumen de lo hablado antes (si trae precios o entregas distintos, usa los de tus instrucciones):\n${resumen}`
+        ].filter(Boolean).join('\n');
+    }
+
+    // Datos del cliente en memoria. Si es otra negociación, no arrastra citas ni resúmenes de la anterior.
+    function recordar(telefono, dealId, datos) {
+        const previo = seguimiento[telefono] || {};
+        const base = String(previo.dealId) === String(dealId) ? previo : { baja: previo.baja };
+        seguimiento[telefono] = { ...base, dealId, reactivado: true, ...datos };
+        guardarSeguimiento();
+    }
+
     // ---------- 1. ENVÍO ----------
     const enProceso = new Set();
     const enviados = new Map(); // id del mensaje → negociación
@@ -191,7 +220,8 @@ module.exports = function crearSeguimientoFrio({
             const e = await etapas(deal.CATEGORY_ID);
             if (!e.completas) return 'faltan etapas en este embudo, ver /seguimiento-frio/revision';
             if (deal.STAGE_ID !== e.fria) return 'ya no está en la etapa fría';
-            if (enviosSinRespuesta(await notasDe(dealId)) !== intento - 1) return 'ese mensaje ya se envió o falta el anterior';
+            const notas = await notasDe(dealId);
+            if (enviosSinRespuesta(notas) !== intento - 1) return 'ese mensaje ya se envió o falta el anterior';
 
             const proyecto = await proyectoDe(deal);
             if (!proyecto.imagen) return 'falta el link de la foto en Render';
@@ -212,8 +242,11 @@ module.exports = function crearSeguimientoFrio({
                 return `WhatsApp lo rechazó: ${detalle(error)}`;
             }
             if (mensajeId) enviados.set(mensajeId, { dealId, intento });
-            seguimiento[telefono] = { ...seguimiento[telefono], dealFrio: String(dealId), dealFormulario: undefined };
-            guardarSeguimiento();
+            const resumen = resumenDe(notas);
+            recordar(telefono, dealId, {
+                dealFrio: String(dealId), dealFormulario: undefined, insistido: true, resumen: resumen || undefined,
+                contexto: contexto('frio', await nombreDelCliente(deal), proyecto.nombre, resumen)
+            });
             await nota(dealId, `${NOTA_ENVIO} ${intento} (${proyecto.nombre}).`);
             return `enviado (${proyecto.nombre})`;
         } finally {
@@ -266,8 +299,10 @@ module.exports = function crearSeguimientoFrio({
             }
             if (mensajeId) enviados.set(mensajeId, { dealId, titulo: deal.TITLE });
             sinFormulario.delete(String(dealId));
-            seguimiento[telefono] = { ...seguimiento[telefono], dealFormulario: String(dealId), dealFrio: undefined };
-            guardarSeguimiento();
+            recordar(telefono, dealId, {
+                dealFormulario: String(dealId), dealFrio: undefined,
+                contexto: contexto('formulario', nombreCompleto(contacto) || nombre, proyecto.nombre)
+            });
             await nota(dealId, `${NOTA_FORMULARIO} (${proyecto.nombre}).`);
             await actualizar(dealId, { TITLE: titulo });
             return `enviado (${proyecto.nombre})`;
@@ -321,16 +356,28 @@ module.exports = function crearSeguimientoFrio({
     }
 
     // Primera respuesta de quien llenó un formulario. Devuelve null si no es el caso.
-    async function responderFormulario(telefono, texto, deals, lead, recordarBaja) {
+    // Si tenía otras negociaciones frías, se cierran con una nota para que no compitan con la actual
+    async function cerrarOtras(deals, actual) {
+        for (const d of deals.slice(0, 10)) {
+            if (String(d.ID) === String(actual)) continue;
+            const et = await etapas(d.CATEGORY_ID);
+            if (![et.fria, et.noValido].includes(d.STAGE_ID)) continue;
+            if (enviosSinRespuesta(await notasDe(d.ID)) < 1) continue;
+            await nota(d.ID, `${NOTA_RESPUESTA}: se atiende en la negociación ${actual}.`);
+        }
+    }
+
+    async function responderFormulario(telefono, texto, deals, recordarBaja) {
         for (const deal of deals.filter(d => d.STAGE_SEMANTIC_ID !== 'S' && d.STAGE_SEMANTIC_ID !== 'F').slice(0, 5)) {
             const id = String(deal.ID);
             if (sinFormulario.has(id)) continue;
+            const e = await etapas(deal.CATEGORY_ID);
+            if ([e.fria, e.noValido].includes(deal.STAGE_ID)) continue; // eso lo maneja el seguimiento frío
             const notas = await notasDe(id);
             const espera = notas.some(t => t.startsWith(NOTA_FORMULARIO)) && !notas.some(t => t.startsWith(NOTA_RESPUESTA_FORMULARIO) || t.startsWith(NOTA_BAJA));
             sinFormulario.add(id);
             if (!espera) continue;
 
-            const e = await etapas(deal.CATEGORY_ID);
             const tipo = await clasificar(texto, 'un mensaje de una inmobiliaria que decía: "Recibimos tu solicitud de información. ¿Qué te gustaría conocer primero: precios, financiamiento o agendar una visita?"');
             console.log(`📝 Respuesta del formulario en la negociación ${id}: ${tipo}`);
             const cita = `El cliente respondió: "${texto.slice(0, 500)}"`;
@@ -348,15 +395,13 @@ module.exports = function crearSeguimientoFrio({
 
             const nombre = await nombreDelCliente(deal);
             const proyecto = (await proyectoDe(deal)).nombre;
-            seguimiento[telefono] = { ...lead, dealId: deal.ID, baja: false, reactivado: true, insistido: tipo === 'NO_INTERESA' };
-            guardarSeguimiento();
+            recordar(telefono, deal.ID, {
+                dealFormulario: id, baja: false, insistido: tipo === 'NO_INTERESA',
+                contexto: contexto('formulario', nombre, proyecto, resumenDe(notas), tipo === 'NO_INTERESA')
+            });
+            await cerrarOtras(deals, id);
             await revisarConversacion(telefono);
-            return {
-                mensaje: '[SYSTEM: Este cliente llenó un formulario y YA está registrado en el CRM: no lo registres otra vez, no te presentes de nuevo y no le pidas el nombre ni el teléfono. '
-                    + `Nombre: ${nombre}. Proyecto: ${proyecto}. Responde al mensaje de WhatsApp en el que le preguntaste qué quería conocer primero: precios, financiamiento o agendar una visita. `
-                    + (tipo === 'NO_INTERESA' ? 'Dijo que no le interesa: agradece y despídete en una frase, sin insistir ni proponer citas.' : 'Contesta lo que pide y guíalo hacia una visita.')
-                    + `]\n\n${texto}`
-            };
+            return { mensaje: texto };
         }
         return null;
     }
@@ -377,6 +422,12 @@ module.exports = function crearSeguimientoFrio({
 
         try {
             const deals = await negociacionesDe(telefono);
+            const probarFormulario = !boton && formulariosActivo();
+            // Lo último que se le envió manda: si fue el formulario, se revisa antes que las negociaciones frías
+            if (probarFormulario && !lead.dealFrio) {
+                const respuesta = await responderFormulario(telefono, texto, deals, recordarBaja);
+                if (respuesta) return respuesta;
+            }
             let deal = null, e = null, notas = [];
             for (const d of deals) {
                 const et = await etapas(d.CATEGORY_ID);
@@ -384,12 +435,14 @@ module.exports = function crearSeguimientoFrio({
                 const n = await notasDe(d.ID);
                 // En LEAD NO VALIDO solo se recupera a quien responde tarde al mensaje de seguimiento
                 if (d.STAGE_ID === et.noValido && (pidioBaja(n) || enviosSinRespuesta(n) < 1)) continue;
+                // Ya respondió y no se le ha enviado otro mensaje: sigue como conversación normal
+                if (enviosSinRespuesta(n) < 1 && n.some(t => t.startsWith(NOTA_RESPUESTA))) continue;
                 deal = d; e = et; notas = n;
                 break;
             }
 
-            if (!deal && !boton && formulariosActivo()) {
-                const respuesta = await responderFormulario(telefono, texto, deals, lead, recordarBaja);
+            if (!deal && probarFormulario && lead.dealFrio) {
+                const respuesta = await responderFormulario(telefono, texto, deals, recordarBaja);
                 if (respuesta) return respuesta;
             }
 
@@ -433,18 +486,14 @@ module.exports = function crearSeguimientoFrio({
             if (tipo !== 'NO_INTERESA') await avisarVendedor(deal, nombre, telefono, proyecto, texto);
 
             // Solo los resúmenes de Sofía: las notas internas del vendedor no se usan
-            const resumen = notas.filter(t => /RESUMEN DE CONVERSACIÓN:|📋 NOVEDADES:/.test(t)).join('\n').slice(-4000);
-            seguimiento[telefono] = {
-                ...lead, dealId: deal.ID, baja: false, insistido: true, reactivado: true, resumen: resumen || lead.resumen
-            };
-            guardarSeguimiento();
-
+            const resumen = resumenDe(notas);
+            recordar(telefono, deal.ID, {
+                dealFrio: String(deal.ID), dealFormulario: undefined, baja: false, insistido: true, resumen: resumen || undefined,
+                contexto: contexto('frio', nombre, proyecto, resumen, tipo === 'NO_INTERESA')
+            });
+            await cerrarOtras(deals, deal.ID);
             await revisarConversacion(telefono);
-            const contexto = '[SYSTEM: Este cliente YA está registrado en el CRM: no lo registres otra vez, no te presentes de nuevo y no le pidas el nombre. '
-                + `Nombre: ${nombre}. Proyecto: ${proyecto}. Responde al mensaje de seguimiento que le enviaste por WhatsApp. `
-                + (tipo === 'NO_INTERESA' ? 'Dijo que no le interesa: agradece y despídete en una frase, sin insistir ni proponer citas. ' : 'Retoma la conversación con naturalidad, sin repetir lo ya hablado. ')
-                + (resumen ? `Resumen de lo hablado antes (puede tener precios o entregas desactualizados: usa los de tus instrucciones):\n${resumen}` : '') + ']';
-            return { mensaje: `${contexto}\n\n${texto}` };
+            return igual;
         } catch (error) {
             // Si Bitrix falla, Sofía atiende como siempre
             console.error('⚠️ Seguimiento: no se pudo procesar la respuesta:', detalle(error));
