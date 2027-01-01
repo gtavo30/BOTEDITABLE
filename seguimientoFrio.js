@@ -22,7 +22,7 @@ const axios = require('axios');
 
 module.exports = function crearSeguimientoFrio({
     app, bitrix, openai, modelo, seguimiento, guardarSeguimiento,
-    responseIdCache, saveThreadToFile, soloDigitos, normalizar, vendedores, adminPhone
+    responseIdCache, saveThreadToFile, soloDigitos, normalizar, codigoUtm, vendedores, adminPhone
 }) {
     const env = (nombre, porDefecto = '') => String(process.env[nombre] || porDefecto).trim();
     const activo = () => /^s[ií]$/i.test(env('SEGUIMIENTO_ACTIVO'));
@@ -108,7 +108,7 @@ module.exports = function crearSeguimientoFrio({
         const contactos = [...new Set(listas.flatMap(l => (l || []).map(x => x.ID)))];
         const deals = contactos.length ? await bitrix('crm.deal.list', {
             filter: { '@CONTACT_ID': contactos }, order: { ID: 'DESC' },
-            select: ['ID', 'TITLE', 'STAGE_ID', 'CATEGORY_ID', 'ASSIGNED_BY_ID', 'STAGE_SEMANTIC_ID', 'COMMENTS', 'DATE_CREATE', 'CONTACT_ID', CAMPO_PROYECTO]
+            select: ['ID', 'TITLE', 'STAGE_ID', 'CATEGORY_ID', 'ASSIGNED_BY_ID', 'STAGE_SEMANTIC_ID', 'COMMENTS', 'DATE_CREATE', 'CONTACT_ID', 'UTM_SOURCE', 'UTM_CAMPAIGN', CAMPO_PROYECTO]
         }) || [] : [];
         // La negociación a la que se le envió el seguimiento va primero
         const recordada = seguimiento[telefono]?.dealFrio || seguimiento[telefono]?.dealFormulario;
@@ -196,6 +196,11 @@ module.exports = function crearSeguimientoFrio({
         guardarSeguimiento();
     }
 
+    // ---------- Medición: UTM Source = código del anuncio, UTM Campaign = mes del seguimiento ----------
+    const codigoDelComentario = (deal) => codigoUtm(String(deal.COMMENTS || '').match(/CAMPAÑA:\s*([^|<\n]+)/i)?.[1]);
+    const hoy = (opciones) => new Intl.DateTimeFormat('es-EC', { timeZone: 'America/Guayaquil', ...opciones }).format(new Date());
+    const mesActual = () => `${hoy({ year: 'numeric' })}-${hoy({ month: '2-digit' }).padStart(2, '0')}`;
+
     // ---------- 1. ENVÍO ----------
     const enProceso = new Set();
     const enviados = new Map(); // id del mensaje → negociación
@@ -241,13 +246,18 @@ module.exports = function crearSeguimientoFrio({
                 await nota(dealId, `⚠️ El mensaje de seguimiento ${intento} no se pudo enviar.`);
                 return `WhatsApp lo rechazó: ${detalle(error)}`;
             }
-            if (mensajeId) enviados.set(mensajeId, { dealId, intento });
+            // Nunca se sobrescribe un dato de origen que ya exista
+            const utm = {};
+            if (!deal.UTM_CAMPAIGN || /^SEGUIMIENTO /.test(deal.UTM_CAMPAIGN)) utm.UTM_CAMPAIGN = `SEGUIMIENTO ${mesActual()}`;
+            if (!deal.UTM_SOURCE && codigoDelComentario(deal)) utm.UTM_SOURCE = codigoDelComentario(deal);
+            if (mensajeId) enviados.set(mensajeId, { dealId, intento, utmAnterior: utm.UTM_CAMPAIGN ? deal.UTM_CAMPAIGN || '' : null });
             const resumen = resumenDe(notas);
             recordar(telefono, dealId, {
                 dealFrio: String(dealId), dealFormulario: undefined, insistido: true, resumen: resumen || undefined,
                 contexto: contexto('frio', await nombreDelCliente(deal), proyecto.nombre, resumen)
             });
             await nota(dealId, `${NOTA_ENVIO} ${intento} (${proyecto.nombre}).`);
+            if (Object.keys(utm).length) await actualizar(dealId, utm).catch(e => console.error('⚠️ No se pudo guardar el UTM:', detalle(e)));
             return `enviado (${proyecto.nombre})`;
         } finally {
             enProceso.delete(dealId);
@@ -316,7 +326,12 @@ module.exports = function crearSeguimientoFrio({
         const envio = enviados.get(mensajeId);
         if (!envio) return;
         enviados.delete(mensajeId);
-        if (envio.intento) return nota(envio.dealId, `${NOTA_FALLO} ${envio.intento}. Revisar el número.`);
+        if (envio.intento) {
+            await nota(envio.dealId, `${NOTA_FALLO} ${envio.intento}. Revisar el número.`);
+            // No se entregó: no debe contar como enviado
+            if (envio.utmAnterior !== null) await actualizar(envio.dealId, { UTM_CAMPAIGN: envio.utmAnterior }).catch(e => console.error('⚠️ No se pudo guardar el UTM:', detalle(e)));
+            return;
+        }
         // Formulario: recupera su nombre original para que el vendedor sepa que debe atenderlo
         await nota(envio.dealId, '⚠️ WhatsApp NO entregó el mensaje al lead del formulario. Contactarlo directamente.');
         await actualizar(envio.dealId, { TITLE: envio.titulo }).catch(e => console.error('⚠️ No se pudo cambiar el nombre:', detalle(e)));
@@ -476,9 +491,10 @@ module.exports = function crearSeguimientoFrio({
             // Marca para medir cuántos leads se recuperan
             const recuperado = tipo === 'INTERESADO';
             if (recuperado && !/LEAD RECUPERADO/.test(deal.COMMENTS || '')) {
-                const fecha = new Intl.DateTimeFormat('es-EC', { timeZone: 'America/Guayaquil', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date());
+                const fecha = hoy({ day: '2-digit', month: '2-digit', year: 'numeric' });
                 cambios.COMMENTS = [deal.COMMENTS, `LEAD RECUPERADO ${fecha}`].filter(Boolean).join(' | ');
             }
+            if (recuperado && !deal.UTM_SOURCE) cambios.UTM_SOURCE = codigoDelComentario(deal) || 'LEAD RECUPERADO';
             await actualizar(deal.ID, cambios);
             await nota(deal.ID, `${NOTA_RESPUESTA} (${{ NO_INTERESA: 'no le interesa', INTERESADO: 'interesado', DUDA: 'por revisar' }[tipo]})${recuperado ? ' - LEAD RECUPERADO' : ''}.\n${cita}`);
             const nombre = await nombreDelCliente(deal);
