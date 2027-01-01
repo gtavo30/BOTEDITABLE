@@ -126,11 +126,24 @@ async function obtenerVendedor(telefono, proyecto) {
     return elegido;
 }
 
-// Campaña: detecta "AD 1234" en el mensaje. Se conserva el primer código del cliente.
+// Campaña: "ad" es la señal. Se copia todo lo que viene después, hasta el final del mensaje
+// (ad 1234, ad1234, ad vv001, adpp001...). Devuelve "AD VV001" o null.
+function leerCodigoAnuncio(texto) {
+    const limpio = String(texto || '').trim().replace(/[\s.,;!)\]}"'*]+$/, '');
+    const match = limpio.match(/\bAD[\s\-_:#]+([a-z0-9][^\n]{0,39})$/i)      // ad + separador + código
+        || limpio.match(/\bAD([a-z]{0,4}[\-_]?\d[^\n]{0,39})$/i)             // código pegado: ad1234, advv001
+        || limpio.match(/\bAD[\s\-_:#]*([a-z]{0,4}[\-_]?\d{2,}[a-z0-9\-_]*)\b/i); // el cliente escribió algo más
+    return match ? `AD ${match[1].trim().replace(/\s+/g, ' ').toUpperCase()}` : null;
+}
+
+// El mismo código sin espacios ni nombre, para UTM Source: "AD VV001 (video)" → "ADVV001"
+const codigoUtm = (campana) => String(campana || '').replace(/\(.*$/, '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+
+// Se conserva el primer código del cliente
 function capturarCampana(userId, texto) {
-    const match = String(texto || '').match(/\bAD[\s\-_:#]*(\d{3,})\b/i);
-    if (match && !campanas[userId]) {
-        campanas[userId] = etiquetaCampana(`AD ${match[1]}`);
+    const codigo = campanas[userId] ? null : leerCodigoAnuncio(texto);
+    if (codigo) {
+        campanas[userId] = etiquetaCampana(codigo);
         guardarJson('campanas.json', campanas);
         console.log(`📊 Campaña detectada para ${userId}: ${campanas[userId]}`);
     }
@@ -280,9 +293,11 @@ function programarResumen(userId) {
 
 // Nombre del anuncio según la lista "AD 1234 = utm" de sofia-instructions.txt
 function etiquetaCampana(codigo) {
-    const numero = codigo.replace(/\D/g, '');
-    const linea = SYSTEM_INSTRUCTIONS.match(new RegExp(`^[ \\t]*AD[ \\t_-]*${numero}[ \\t]*=[ \\t]*(.+?)[ \\t\\r]*$`, 'im'));
-    return linea ? `${codigo} (${linea[1]})` : codigo;
+    const clave = (v) => String(v).replace(/[^a-z0-9]/gi, '').toUpperCase();
+    for (const [, numero, nombre] of SYSTEM_INSTRUCTIONS.matchAll(/^[ \t]*AD[ \t_-]*([^=\n]+?)[ \t]*=[ \t]*(.+?)[ \t\r]*$/gim)) {
+        if (clave(`AD${numero}`) === clave(codigo)) return `${codigo} (${nombre})`;
+    }
+    return codigo;
 }
 
 async function enviarMensaje(userId, texto, phone_no_id, token, platform) {
@@ -783,7 +798,7 @@ function scheduleProcessing(userId, phone_no_id, token, platform) {
 // Seguimiento a leads fríos (ver seguimientoFrio.js). Apagado si SEGUIMIENTO_ACTIVO no es "si".
 const seguimientoFrio = require('./seguimientoFrio')({
     app, bitrix, openai, modelo: OPENAI_MODEL, seguimiento, guardarSeguimiento,
-    responseIdCache, saveThreadToFile, soloDigitos, normalizar,
+    responseIdCache, saveThreadToFile, soloDigitos, normalizar, codigoUtm,
     vendedores: [...VENDEDORES_VILLA_VENETTO, VENDEDOR_OTROS], adminPhone: ADMIN_PHONE
 });
 
@@ -949,6 +964,11 @@ async function addCustomerContactAndProjectToCRM(
     
     const seller = await obtenerVendedor(leadPhoneNumber, projectName);
     const assignedUserId = seller.userId;
+    // Si Render se reinició y olvidó el código, se busca en el primer mensaje del cliente
+    if (!campanas[senderId]) {
+        const historial = Array.isArray(conversationHistory) ? conversationHistory : [];
+        capturarCampana(senderId, historial.map(String).find(m => /^cliente:/i.test(m.trim())));
+    }
     const campana = campanas[senderId];
     console.log(`👤 Project: ${projectName} → ${seller.nombre} (ID ${assignedUserId}) | Campaña: ${campana || 'sin código'}`);
 
@@ -956,7 +976,7 @@ async function addCustomerContactAndProjectToCRM(
 
     const commands = {
         createContact: `crm.contact.add?FIELDS[NAME]=${encodeURIComponent(firstName)}&FIELDS[LAST_NAME]=${encodeURIComponent(lastName)}&FIELDS[EMAIL][0][VALUE]=${encodeURIComponent(email)}&FIELDS[EMAIL][0][VALUE_TYPE]=WORK&FIELDS[PHONE][0][VALUE]=${encodeURIComponent('+' + leadPhoneNumber)}&FIELDS[PHONE][0][VALUE_TYPE]=WORK&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`,
-        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent(`Lead - ${firstName} ${lastName}`)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
+        createDeal: `crm.deal.add?FIELDS[TITLE]=${encodeURIComponent(`Lead - ${firstName} ${lastName}`)}&FIELDS[CONTACT_ID]=$result[createContact]&FIELDS[COMMENTS]=${encodeURIComponent(dealComment)}&FIELDS[UF_CRM_1706240341362]=${encodeURIComponent(projectName)}${campana ? `&FIELDS[UTM_SOURCE]=${encodeURIComponent(codigoUtm(campana))}` : ''}&FIELDS[ASSIGNED_BY_ID]=${assignedUserId}`
     };
 
     // El resumen se agrega después (ver escribirResumen)
