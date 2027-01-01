@@ -529,7 +529,14 @@ module.exports = function crearSeguimientoFrio({
             .catch(e => console.error(`❌ ${etiqueta}, negociación ${dealId}:`, detalle(e)));
     });
     ruta('/seguimiento-frio', 'Seguimiento', activo, (dealId, q) => PLANTILLAS[Number(q.intento)] && enviarSeguimiento(dealId, Number(q.intento)));
-    ruta('/bienvenida-formulario', 'Formulario', formulariosActivo, (dealId) => enviarBienvenida(dealId));
+    ruta('/bienvenida-formulario', 'Formulario', formulariosActivo, async (dealId) => {
+        // Espera antes de la bienvenida, para que no parezca automática (Bitrix permite mínimo 10 minutos)
+        const minutos = Number(env('FORMULARIOS_ESPERA_MIN', '2'));
+        const espera = (minutos >= 0 && minutos <= 60 ? minutos : 2) * 60000;
+        console.log(`⏳ Formulario, negociación ${dealId}: se enviará en ${espera / 60000} min`);
+        await new Promise(listo => setTimeout(listo, espera));
+        return enviarBienvenida(dealId);
+    });
 
     // Revisión: muestra qué está listo y qué falta. No envía ni cambia nada.
     app.get('/seguimiento-frio/revision', async (req, res) => {
@@ -539,7 +546,7 @@ module.exports = function crearSeguimientoFrio({
             const e = await etapas(req.query.embudo);
             const ok = (v) => v ? 'OK' : 'FALTA';
             res.json({
-                activo: activo(), formulariosActivo: formulariosActivo(), mensajesEncendidos: maxIntentos(),
+                activo: activo(), formulariosActivo: formulariosActivo(), esperaFormularioMin: Number(env('FORMULARIOS_ESPERA_MIN', '2')), mensajesEncendidos: maxIntentos(),
                 etapas: { 'Prospecto Creado': ok(e.creado), 'LEAD FRIO/NO RESPONDE': ok(e.fria), 'LEAD NO VALIDO': ok(e.noValido), '1mer Contacto': ok(e.contacto) },
                 etapasEnBitrix: e.nombres,
                 render: Object.fromEntries(['WHATSAPP_PHONE_ID', 'TOKEN', 'IMAGEN_VILLA_VENETTO', 'IMAGEN_PORTO_ALEGRE', 'IMAGEN_GENERAL'].map(n => [n, ok(env(n))]))
