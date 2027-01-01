@@ -4,7 +4,8 @@
 // Todo está apagado hasta poner SEGUIMIENTO_ACTIVO=si en Render.
 //
 // LEAD FRIO/NO RESPONDE → a los 3 días sale el mensaje
-//   le interesa o hay duda            → Gestión de cita + aviso al vendedor
+//   responde (le interesa o hay duda)  → 1mer Contacto + aviso al vendedor
+//   y si agenda cita                  → Gestión de cita (flujo normal de Sofía)
 //   no le interesa o pide la baja     → LEAD NO VALIDO
 //   no responde hasta el día 10       → LEAD NO VALIDO (regla de Bitrix)
 // Lo que ya se envió o respondió se lee de las notas de la negociación.
@@ -45,10 +46,10 @@ module.exports = function crearSeguimientoFrio({
         const datos = {
             fria: porNombre(env('SEGUIMIENTO_ETAPA_FRIA', 'LEAD FRIO/NO RESPONDE')),
             noValido: porNombre(env('SEGUIMIENTO_ETAPA_NO_VALIDO', 'LEAD NO VALIDO')),
-            cita: lista.find(e => /gesti.*cita/.test(normalizar(e.NAME)))?.STATUS_ID,
+            contacto: porNombre(env('SEGUIMIENTO_ETAPA_RESPONDE', '1mer Contacto')),
             nombres: lista.map(e => e.NAME)
         };
-        datos.completas = Boolean(datos.fria && datos.noValido && datos.cita);
+        datos.completas = Boolean(datos.fria && datos.noValido && datos.contacto);
         etapasCache.set(id, { hora: Date.now(), datos });
         return datos;
     }
@@ -76,13 +77,21 @@ module.exports = function crearSeguimientoFrio({
     async function negociacionesDe(telefono) {
         const formatos = ['+' + telefono, telefono];
         if (telefono.startsWith('593')) formatos.push('0' + telefono.slice(3));
-        const res = await bitrix('crm.duplicate.findbycomm', { entity_type: 'CONTACT', type: 'PHONE', values: formatos });
-        const contactos = res?.CONTACT || [];
-        if (!contactos.length) return [];
-        return await bitrix('crm.deal.list', {
-            filter: { CONTACT_ID: contactos }, order: { ID: 'DESC' },
-            select: ['ID', 'TITLE', 'STAGE_ID', 'CATEGORY_ID', 'ASSIGNED_BY_ID', 'STAGE_SEMANTIC_ID', CAMPO_PROYECTO]
-        }) || [];
+        // crm.duplicate.findbycomm solo devuelve 20 contactos: con crm.contact.list salen primero los más nuevos
+        const listas = await Promise.all(formatos.map(f => bitrix('crm.contact.list', {
+            filter: { PHONE: f }, select: ['ID'], order: { ID: 'DESC' }
+        })));
+        const contactos = [...new Set(listas.flatMap(l => (l || []).map(x => x.ID)))];
+        const deals = contactos.length ? await bitrix('crm.deal.list', {
+            filter: { '@CONTACT_ID': contactos }, order: { ID: 'DESC' },
+            select: ['ID', 'TITLE', 'STAGE_ID', 'CATEGORY_ID', 'ASSIGNED_BY_ID', 'STAGE_SEMANTIC_ID', 'COMMENTS', CAMPO_PROYECTO]
+        }) || [] : [];
+        // La negociación a la que se le envió el seguimiento va primero
+        const recordada = seguimiento[telefono]?.dealFrio;
+        if (!recordada) return deals;
+        const i = deals.findIndex(d => String(d.ID) === String(recordada));
+        const primera = i >= 0 ? deals.splice(i, 1)[0] : await bitrix('crm.deal.get', { id: recordada }).catch(() => null);
+        return primera ? [primera, ...deals] : deals;
     }
 
     // ---------- WhatsApp ----------
@@ -98,15 +107,16 @@ module.exports = function crearSeguimientoFrio({
     }
 
     // Avisa al vendedor y al administrador. Si falla el del vendedor, deja una actividad en Bitrix.
-    async function avisarVendedor(deal, nombre, telefono, respuesta) {
+    async function avisarVendedor(deal, nombre, telefono, proyecto, respuesta) {
         const vendedor = vendedores.find(v => v.userId === String(deal.ASSIGNED_BY_ID));
-        const textos = [nombre, '+' + telefono, deal[CAMPO_PROYECTO], respuesta.slice(0, 300)];
+        const textos = [nombre, '+' + telefono, proyecto, respuesta.slice(0, 300)];
         const enviar = (destino) => enviarPlantilla(destino, PLANTILLA_VENDEDOR, textos).then(() => true, (error) => {
             console.error('⚠️ No se pudo avisar por WhatsApp:', detalle(error));
             return false;
         });
         const avisado = vendedor ? await enviar(vendedor.celular) : false;
-        if (adminPhone && adminPhone !== vendedor?.celular) await enviar(adminPhone);
+        const avisadoAdmin = adminPhone && adminPhone !== vendedor?.celular ? await enviar(adminPhone) : avisado;
+        console.log(`🔔 Aviso de lead frío: ${vendedor ? vendedor.nombre : 'responsable sin WhatsApp en el bot'} ${avisado ? 'sí' : 'no'}, administrador ${avisadoAdmin ? 'sí' : 'no'}`);
         if (avisado) return;
         await bitrix('crm.activity.todo.add', {
             ownerTypeId: 2, ownerId: Number(deal.ID),
@@ -117,16 +127,21 @@ module.exports = function crearSeguimientoFrio({
     }
 
     // Links de las fotos: variables IMAGEN_... en Render
-    function datosDelProyecto(proyecto) {
-        const p = normalizar(proyecto);
+    const PROYECTOS = [
+        { nombre: 'Porto Alegre', patron: /porto\s*alegre/, imagen: 'IMAGEN_PORTO_ALEGRE' },
+        { nombre: 'Villa Venetto', patron: /villa\s*vene+t+o/, imagen: 'IMAGEN_VILLA_VENETTO' },
+        { nombre: 'Belo Horizonte', patron: /belo\s*horizonte/, imagen: 'IMAGEN_BELO_HORIZONTE' }
+    ];
+    // Busca el proyecto en el producto, luego en el comentario y al final en el campo
+    async function proyectoDe(deal) {
+        const productos = await bitrix('crm.deal.productrows.get', { id: deal.ID }).catch(() => []) || [];
         const general = env('IMAGEN_GENERAL');
-        if (/porto\s*alegre/.test(p)) return { nombre: 'Porto Alegre', imagen: env('IMAGEN_PORTO_ALEGRE', general) };
-        if (/villa\s*vene+t+o/.test(p)) return { nombre: 'Villa Venetto', imagen: env('IMAGEN_VILLA_VENETTO', general) };
-        if (/belo\s*horizonte/.test(p)) return { nombre: 'Belo Horizonte', imagen: general };
+        for (const texto of [productos.map(x => x.PRODUCT_NAME).join(' '), deal.COMMENTS, deal[CAMPO_PROYECTO]]) {
+            const p = PROYECTOS.find(x => x.patron.test(normalizar(texto)));
+            if (p) return { nombre: p.nombre, imagen: env(p.imagen, general) };
+        }
         return { nombre: 'nuestros proyectos', imagen: general };
     }
-    const excluidos = () => env('SEGUIMIENTO_EXCLUIR', 'Belo Horizonte');
-    const excluido = (nombre) => excluidos().split(',').some(x => normalizar(x) === normalizar(nombre));
 
     // ---------- 1. ENVÍO ----------
     const enProceso = new Set();
@@ -144,8 +159,7 @@ module.exports = function crearSeguimientoFrio({
             if (deal.STAGE_ID !== e.fria) return 'ya no está en la etapa fría';
             if (enviosSinRespuesta(await notasDe(dealId)) !== intento - 1) return 'ese mensaje ya se envió o falta el anterior';
 
-            const proyecto = datosDelProyecto(deal[CAMPO_PROYECTO]);
-            if (excluido(proyecto.nombre)) return `proyecto excluido: ${proyecto.nombre}`;
+            const proyecto = await proyectoDe(deal);
             if (!proyecto.imagen) return 'falta el link de la foto en Render';
             if (!Number(deal.CONTACT_ID)) return 'la negociación no tiene contacto';
 
@@ -155,7 +169,7 @@ module.exports = function crearSeguimientoFrio({
 
             // La baja vale para todas las negociaciones de esa persona
             if (seguimiento[telefono]?.baja) return 'pidió no ser contactado';
-            const ids = new Set([String(dealId), ...(await negociacionesDe(telefono)).map(d => String(d.ID))]);
+            const ids = new Set([String(dealId), ...(await negociacionesDe(telefono)).slice(0, 10).map(d => String(d.ID))]);
             for (const id of ids) {
                 if (pidioBaja(await notasDe(id))) return 'pidió no ser contactado';
             }
@@ -169,8 +183,10 @@ module.exports = function crearSeguimientoFrio({
                 return `WhatsApp lo rechazó: ${detalle(error)}`;
             }
             if (mensajeId) enviados.set(mensajeId, { dealId, intento });
+            seguimiento[telefono] = { ...seguimiento[telefono], dealFrio: String(dealId) };
+            guardarSeguimiento();
             await nota(dealId, `${NOTA_ENVIO} ${intento} (${proyecto.nombre}).`);
-            return 'enviado';
+            return `enviado (${proyecto.nombre})`;
         } finally {
             enProceso.delete(dealId);
         }
@@ -230,7 +246,10 @@ module.exports = function crearSeguimientoFrio({
             }
 
             if (!deal) {
-                if (!boton) return igual;
+                if (!boton) {
+                    if (lead.dealFrio) console.log(`🔎 Seguimiento: +${telefono} escribió, pero su negociación ${lead.dealFrio} ya salió de la etapa fría`);
+                    return igual;
+                }
                 // Pidió la baja cuando el vendedor ya la había movido. Una venta ganada no se mueve.
                 const d = deals[0];
                 if (d) {
@@ -252,10 +271,11 @@ module.exports = function crearSeguimientoFrio({
                 return CONFIRMACION_BAJA;
             }
 
-            await mover(deal.ID, tipo === 'NO_INTERESA' ? e.noValido : e.cita);
+            await mover(deal.ID, tipo === 'NO_INTERESA' ? e.noValido : e.contacto);
             await nota(deal.ID, `${NOTA_RESPUESTA} (${{ NO_INTERESA: 'no le interesa', INTERESADO: 'interesado', DUDA: 'por revisar' }[tipo]}).\n${cita}`);
             const nombre = String(deal.TITLE || '').replace(/^Lead\s*-\s*/i, '');
-            if (tipo !== 'NO_INTERESA') await avisarVendedor(deal, nombre, telefono, texto);
+            const proyecto = (await proyectoDe(deal)).nombre;
+            if (tipo !== 'NO_INTERESA') await avisarVendedor(deal, nombre, telefono, proyecto, texto);
 
             // Solo los resúmenes de Sofía: las notas internas del vendedor no se usan
             const resumen = notas.filter(t => /RESUMEN DE CONVERSACIÓN:|📋 NOVEDADES:/.test(t)).join('\n').slice(-4000);
@@ -273,7 +293,7 @@ module.exports = function crearSeguimientoFrio({
             }
 
             const contexto = '[SYSTEM: Este cliente YA está registrado en el CRM: no lo registres otra vez, no te presentes de nuevo y no le pidas el nombre. '
-                + `Nombre: ${nombre}. Proyecto: ${deal[CAMPO_PROYECTO] || 'sin definir'}. Responde al mensaje de seguimiento que le enviaste por WhatsApp. `
+                + `Nombre: ${nombre}. Proyecto: ${proyecto}. Responde al mensaje de seguimiento que le enviaste por WhatsApp. `
                 + (tipo === 'NO_INTERESA' ? 'Dijo que no le interesa: agradece y despídete en una frase, sin insistir ni proponer citas. ' : 'Retoma la conversación con naturalidad, sin repetir lo ya hablado. ')
                 + (resumen ? `Resumen de lo hablado antes (puede tener precios o entregas desactualizados: usa los de tus instrucciones):\n${resumen}` : '') + ']';
             return { mensaje: `${contexto}\n\n${texto}` };
@@ -292,8 +312,14 @@ module.exports = function crearSeguimientoFrio({
     };
 
     app.post('/seguimiento-frio', express.urlencoded({ extended: true }), (req, res) => {
-        if (!claveValida(req.query.clave)) return res.sendStatus(403);
-        if (!activo()) return res.status(503).send('apagado');
+        if (!claveValida(req.query.clave)) {
+            console.error('⚠️ Seguimiento: Bitrix llamó con una clave incorrecta');
+            return res.sendStatus(403);
+        }
+        if (!activo()) {
+            console.log('⚠️ Seguimiento: Bitrix llamó, pero SEGUIMIENTO_ACTIVO no es "si"');
+            return res.status(503).send('apagado');
+        }
         const dealId = String(req.query.deal || '').match(/\d+/)?.[0]
             || JSON.stringify(req.body || {}).match(/DEAL_(\d+)/)?.[1];
         const intento = Number(req.query.intento);
@@ -316,10 +342,9 @@ module.exports = function crearSeguimientoFrio({
             const ok = (v) => v ? 'OK' : 'FALTA';
             res.json({
                 activo: activo(), mensajesEncendidos: maxIntentos(),
-                etapas: { 'LEAD FRIO/NO RESPONDE': ok(e.fria), 'LEAD NO VALIDO': ok(e.noValido), 'Gestión de cita': ok(e.cita) },
+                etapas: { 'LEAD FRIO/NO RESPONDE': ok(e.fria), 'LEAD NO VALIDO': ok(e.noValido), '1mer Contacto': ok(e.contacto) },
                 etapasEnBitrix: e.nombres,
-                render: Object.fromEntries(['WHATSAPP_PHONE_ID', 'TOKEN', 'IMAGEN_VILLA_VENETTO', 'IMAGEN_PORTO_ALEGRE', 'IMAGEN_GENERAL'].map(n => [n, ok(env(n))])),
-                excluidos: excluidos()
+                render: Object.fromEntries(['WHATSAPP_PHONE_ID', 'TOKEN', 'IMAGEN_VILLA_VENETTO', 'IMAGEN_PORTO_ALEGRE', 'IMAGEN_GENERAL'].map(n => [n, ok(env(n))]))
             });
         } catch (error) {
             console.error('⚠️ Revisión:', detalle(error));
