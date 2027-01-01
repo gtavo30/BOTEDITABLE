@@ -144,6 +144,9 @@ const temporizadoresResumen = new Map();
 const MINUTOS_RESUMEN = Number(process.env.MINUTOS_RESUMEN) || 10;
 const guardarSeguimiento = () => guardarJson('leads.json', seguimiento);
 
+// Lo que Sofía ya sabe de quien recibió una plantilla (ver seguimientoFrio.js)
+const contextoCliente = (userId) => seguimiento[userId]?.contexto ? `\n\n${seguimiento[userId].contexto}` : '';
+
 async function bitrix(metodo, datos) {
     const res = await axios({
         method: 'POST',
@@ -398,7 +401,7 @@ async function insistir(userId, phone_no_id, token, platform) {
     try {
         const respuesta = await openai.responses.create({
             model: OPENAI_MODEL,
-            instructions: SYSTEM_INSTRUCTIONS + fechaActual(),
+            instructions: SYSTEM_INSTRUCTIONS + fechaActual() + contextoCliente(userId),
             previous_response_id: previousResponseId,
             input: `[SYSTEM: El cliente no ha respondido en ${MINUTOS_INSISTENCIA} minutos. Escribe UN solo mensaje corto y amable, relacionado con lo último que se habló, invitando a continuar o a agendar una visita. No repitas enlaces ni precios. Responde exactamente NO_INSISTIR si dijo que no le interesa, pidió que no le escriban, se despidió, busca algo que no ofrecemos o preguntaba por empleo.]`
         });
@@ -1112,7 +1115,7 @@ NO uses el ID ${leadPhoneNumber} como número de teléfono.]\n\n${prompt}`;
 
             const requestParams = {
                 model: OPENAI_MODEL,
-                instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual(),
+                instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual() + contextoCliente(leadPhoneNumber),
                 input: enhancedPrompt,
                 tools: TOOLS,
             };
@@ -1275,7 +1278,7 @@ async function handleFunctionCallsIfAny(response, phone_no_id, token, leadPhoneN
         // Las instructions NO se heredan con previous_response_id: hay que reenviarlas.
         currentResponse = await openai.responses.create({
             model: OPENAI_MODEL,
-            instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual(),
+            instructions: SYSTEM_INSTRUCTIONS + REGLAS_DE_ENVIO + fechaActual() + contextoCliente(leadPhoneNumber),
             previous_response_id: currentResponse.id,
             input: functionOutputs,
             tools: TOOLS,
